@@ -2,3 +2,6 @@
 **/obj/
 **/__pycache__/
 /artifacts/
+/generated/
+/samples/
+/src/samples/

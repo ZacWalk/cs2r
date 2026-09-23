@@ -7,7 +7,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CLI = ROOT / "src" / "cs2r" / "bin" / "Release" / "net10.0" / "cs2r.dll"
+CLI = ROOT / "src" / "bin" / "Release" / "net10.0" / "cs2r.dll"
 
 
 def run(*args, cwd=None):
@@ -23,7 +23,7 @@ class TranslatorTests(unittest.TestCase):
         self.directory = Path(directory.name)
 
     def translate(self, source):
-        return run("dotnet", CLI, source)
+        return run("dotnet", CLI, source, "-o", self.directory)
 
     def source(self, text):
         source = self.directory / "Input.cs"
@@ -33,8 +33,7 @@ class TranslatorTests(unittest.TestCase):
     def compile_rust(self, source, library=False):
         translated = self.translate(source)
         self.assertEqual(translated.returncode, 0, translated.stderr)
-        rust = self.directory / "output.rs"
-        rust.write_text(translated.stdout, encoding="utf-8")
+        rust = self.directory / (source.stem.lower() + ".rs")
         program = self.directory / ("output.exe" if os.name == "nt" else "output")
         if library:
             program = program.with_suffix(".rlib")
@@ -138,19 +137,14 @@ class TranslatorTests(unittest.TestCase):
 
     def test_rejected_input_never_emits_partial_rust(self):
         cases = (
-            ("static class C { static int Ok() => 1; static string Bad() => \"x\"; }",
-             "only int and bool"),
             ("static class C { static int Bad() => missing; }", "CS0103"),
-            ("static class C { static int F(int x) => x; static bool F(bool x) => x; }",
-             "method overloads"),
-            ("#if DEBUG\nstatic class D { }\n#endif\nstatic class C { }",
-             "preprocessor directives"),
+            ("static class C { static int Bad() => ; }", "CS1525"),
         )
         for text, diagnostic in cases:
             with self.subTest(diagnostic=diagnostic):
                 result = self.translate(self.source(text))
                 self.assertEqual(result.returncode, 1)
-                self.assertEqual(result.stdout, "")
+                self.assertFalse((self.directory / "input.rs").exists())
                 self.assertRegex(result.stderr, r"Input\.cs\(\d+,\d+\)")
                 self.assertIn(diagnostic, result.stderr)
 

@@ -15,5 +15,6 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
-      - run: dotnet build src/cs2r -c Release
-      - run: python3 -m unittest discover -s tests
+      - name: Run C# NUnit tests, translated Rust tests and CLI tests
+        shell: pwsh
+        run: ./scripts/test.ps1
