@@ -159,17 +159,35 @@ internal sealed partial class Translate
                     { Type = t };
                 return true;
             }
-            case "Max" or "Min":
+            case "Max" or "Min" when a.Count <= 1:
             {
                 var m = ma.Name.Identifier.Text == "Max" ? "max" : "min";
                 var src = LowerToIterator(ma.Expression);
-                // Over a Vec/array `.iter()` yields `&T`, so `.max()/.min()` return `Option<&T>` and
-                // `.unwrap()` is `&T` — mismatching an owned `T` result (E0308). For a Copy element
-                // (`t` is a PrimType), copy out first so the result is owned `T`. (A Range/iterator source
-                // already yields owned `T`; leave it, `.copied()` there would be `i32: Iterator` E0599.)
                 var srcIsCollection = LowerType(_model.GetTypeInfo(ma.Expression).Type) is VecType or ArrayType;
-                if (t is PrimType && t is not PrimType { Name: "f64" or "f32" } && srcIsCollection)
-                    src = new MethodCallExpr(src, "copied", Array.Empty<IrExpr>(), null);
+
+                if (t is StringType)
+                {
+                    result = TodoGap("Max/Min with culture-sensitive String comparison", inv, t);
+                    return true;
+                }
+
+                if (t is not PrimType)
+                {
+                    result = TodoGap("Max/Min over non-primitive type", inv, t);
+                    return true;
+                }
+
+                if (a.Count == 1)
+                {
+                    src = new MethodCallExpr(src, "map",
+                        [LowerLinqSelector(a[0].Expression)], null);
+                }
+                else if (srcIsCollection)
+                {
+                    src = new MethodCallExpr(src, t is PrimType ? "copied" : "cloned",
+                        Array.Empty<IrExpr>(), null);
+                }
+
                 IrExpr inner;
                 if (t is PrimType { Name: "f64" or "f32" })
                 {
@@ -188,6 +206,9 @@ internal sealed partial class Translate
                 result = new MethodCallExpr(inner, "unwrap", Array.Empty<IrExpr>(), null) { Type = t };
                 return true;
             }
+            case "Max" or "Min":
+                result = TodoGap("Max/Min overload", inv, t);
+                return true;
             case "Count" when a.Count == 0:
             {
                 var c = new MethodCallExpr(LowerToIterator(ma.Expression), "count", Array.Empty<IrExpr>(), null);
@@ -318,11 +339,12 @@ internal sealed partial class Translate
                 result = new MethodCallExpr(zip, "map", new List<IrExpr> { closure }, null) { Type = t };
                 return true;
             }
-            // `.Take(n)` -> `.take(n as usize)`, staying a lazy iterator (its item type is preserved).
+            // `.Take(n)` treats negative counts as zero.
             case "Take" when a.Count == 1:
             {
                 var src = LowerToIterator(ma.Expression);
-                var n = new CastExpr(LowerExpr(a[0].Expression), PrimType.USize);
+                var n = new IntrinsicExpr("nonnegative_usize", [LowerExpr(a[0].Expression)])
+                    { Type = PrimType.USize };
                 var item = src.Type is ImplIteratorType iit ? iit.Item
                     : src.Type is VecType vt ? vt.Elem
                     : LowerType((_model.GetTypeInfo(ma.Expression).Type as INamedTypeSymbol)?.TypeArguments
@@ -331,11 +353,12 @@ internal sealed partial class Translate
                     { Type = new ImplIteratorType(item) };
                 return true;
             }
-            // `.Skip(n)` -> `.skip(n as usize)`, staying a lazy iterator (its item type is preserved).
+            // `.Skip(n)` treats negative counts as zero.
             case "Skip" when a.Count == 1:
             {
                 var src = LowerToIterator(ma.Expression);
-                var n = new CastExpr(LowerExpr(a[0].Expression), PrimType.USize);
+                var n = new IntrinsicExpr("nonnegative_usize", [LowerExpr(a[0].Expression)])
+                    { Type = PrimType.USize };
                 var item = src.Type is ImplIteratorType iit ? iit.Item
                     : src.Type is VecType vt ? vt.Elem
                     : LowerType((_model.GetTypeInfo(ma.Expression).Type as INamedTypeSymbol)?.TypeArguments
@@ -451,6 +474,7 @@ internal sealed partial class Translate
                    }
                })
             expression = source;
+        if (IsEnumerableRange(expression)) return false;
         return LowerType(_model.GetTypeInfo(expression).Type) is VecType or ArrayType;
     }
 }

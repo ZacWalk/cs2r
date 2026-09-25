@@ -1,11 +1,12 @@
 using System.Text;
+using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace cs2r.Pipeline;
 
 internal sealed partial class Translate
 {
-    // `$"a {x} b"` -> `format!("a {} b", x)`. Format/alignment clauses are dropped (Display).
+    // `$"a {x:F2} b"` -> `format!("a {:.2} b", x)`.
     private IrExpr LowerInterpolatedString(InterpolatedStringExpressionSyntax interp, RustType t)
     {
         var fmt = new StringBuilder("\"");
@@ -17,8 +18,58 @@ internal sealed partial class Translate
                     fmt.Append(EscapeForRustFormat(text.TextToken.ValueText));
                     break;
                 case InterpolationSyntax ip:
-                    fmt.Append("{}");
                     var value = LowerExpr(ip.Expression);
+                    var specialType = _model.GetTypeInfo(ip.Expression).Type?.SpecialType;
+                    var formatSpec = ip.FormatClause?.FormatStringToken.ValueText ?? string.Empty;
+                    var rustSpec = string.Empty;
+
+                    if (specialType is SpecialType.System_Single or SpecialType.System_Double)
+                    {
+                        Notes.Add($"floating interpolation depends on C# culture: `{Trunc(ip.ToString())}`");
+                        return new RawExpr("todo!(\"floating interpolation culture\")") { Type = t };
+                    }
+
+                    if (formatSpec.Length > 0)
+                    {
+                        var numeric = specialType is SpecialType.System_SByte or SpecialType.System_Byte
+                            or SpecialType.System_Int16 or SpecialType.System_UInt16
+                            or SpecialType.System_Int32 or SpecialType.System_UInt32
+                            or SpecialType.System_Int64 or SpecialType.System_UInt64
+                            or SpecialType.System_Single or SpecialType.System_Double
+                            or SpecialType.System_Decimal;
+                        if (!numeric
+                            || (specialType is not SpecialType.System_Single
+                                and not SpecialType.System_Double
+                                and not SpecialType.System_Decimal
+                                && char.ToUpperInvariant(formatSpec[0]) == 'F')
+                            || !TryTranslateNumericSpec(formatSpec, out rustSpec))
+                        {
+                            Notes.Add($"interpolation format: `{Trunc(ip.ToString())}`");
+                            return new RawExpr("todo!(\"interpolation format\")") { Type = t };
+                        }
+                    }
+
+                    if (ip.AlignmentClause is { } alignment)
+                    {
+                        var widthValue = _model.GetConstantValue(alignment.Value);
+                        if (!widthValue.HasValue || widthValue.Value is not int width
+                            || (rustSpec.Length > 0 && rustSpec[0] == '0'))
+                        {
+                            Notes.Add($"interpolation alignment: `{Trunc(ip.ToString())}`");
+                            return new RawExpr("todo!(\"interpolation alignment\")") { Type = t };
+                        }
+
+                        rustSpec = (width < 0 ? "<" : ">") + Math.Abs(width) + rustSpec;
+                    }
+
+                    fmt.Append(rustSpec.Length > 0 ? $"{{:{rustSpec}}}" : "{}");
+                    if (value.Type is OptionType { Inner: PrimType { Name: "bool" } })
+                        value = new IntrinsicExpr("nullable_bool_string", [value]) { Type = new StringType() };
+                    else if (value.Type is OptionType)
+                        value = new IntrinsicExpr("nullable_to_string", [value]) { Type = new StringType() };
+                    else if (specialType == SpecialType.System_Boolean)
+                        value = new IntrinsicExpr("bool_string", [value]) { Type = new StringType() };
+
                     if (value.Type is OptionType { Inner: StringType })
                     {
                         var borrowed = new MethodCallExpr(value, "as_deref", Array.Empty<IrExpr>(), null)
@@ -139,8 +190,8 @@ internal sealed partial class Translate
     }
 
     // Translates a C# standard numeric format specifier (the part after `:`) to a Rust one. Handles
-    // the common, faithful cases: hex `X`/`x[n]`, decimal pad `D[n]`, fixed-point `F[n]`, and an
-    // all-zeros custom width (`0000`). Anything else returns false (the caller gap-notes it).
+    // the common, faithful cases: hex `X`/`x[n]` and fixed-point `F[n]`. Decimal/all-zero padding is
+    // refused because Rust counts a leading sign inside the width, while C# pads only the digits.
     private static bool TryTranslateNumericSpec(string spec, out string rust)
     {
         rust = "";
@@ -165,15 +216,16 @@ internal sealed partial class Translate
 
                 return false;
             case 'D' or 'd':
-                if (rest.Length == 0) return true; // plain decimal → no spec
-                if (rest.All(char.IsDigit))
+                // Rust's zero padding counts the sign in the width, while C# D/n pads digits after it.
+                // Without a signedness check here, negative values would silently become `-05` vs `-005`.
+                return false;
+            case 'F' or 'f':
+                if (rest.Length == 0)
                 {
-                    rust = "0" + rest;
+                    rust = ".2";
                     return true;
                 }
 
-                return false;
-            case 'F' or 'f':
                 if (rest.Length > 0 && rest.All(char.IsDigit))
                 {
                     rust = "." + rest;
@@ -183,11 +235,8 @@ internal sealed partial class Translate
                 return false;
         }
 
-        if (spec.All(c => c == '0')) // custom all-zeros pad, e.g. `0000` → width 4 zero-pad
-        {
-            rust = "0" + spec.Length;
-            return true;
-        }
+        if (spec.All(c => c == '0'))
+            return false; // same sign/width mismatch as D/n
 
         return false;
     }

@@ -12,10 +12,11 @@ try {
     if (!$passed) { throw 'No NUnit tests passed.' }
 
     $cli = 'src/bin/Release/net10.0/cs2r.dll'
-    dotnet $cli tests/Test artifacts/test
+    dotnet $cli tests/Test artifacts/test -c Release
     $summary = (Get-Content artifacts/test/report.json -Raw | ConvertFrom-Json).summary
     if ($summary.testsConverted -ne $passed -or $summary.testsSkipped -or
-        $summary.sourceFilesWithGaps -or $summary.internalFailures -or $summary.analysisFailed) {
+        $summary.sourceFilesWithGaps -or $summary.internalFailures -or $summary.analysisFailed -or
+        $summary.compileErrors) {
         throw "Expected $passed translated tests and no gaps. See artifacts/test/report.md"
     }
     cargo test --quiet --manifest-path artifacts/test/Cargo.toml | Tee-Object -Variable log
@@ -28,7 +29,13 @@ try {
     if ($Samples) {
         & "$PSScriptRoot/download-samples.ps1"
         foreach ($sample in (Get-Content "$PSScriptRoot/samples.json" -Raw | ConvertFrom-Json)) {
-            dotnet $cli "samples/$($sample.name)/$($sample.input)" "artifacts/samples/$($sample.name)"
+            dotnet $cli "samples/$($sample.name)/$($sample.input)" "artifacts/samples/$($sample.name)" -c Release
+            $sampleSummary = (Get-Content "artifacts/samples/$($sample.name)/report.json" -Raw |
+                ConvertFrom-Json).summary
+            if ($sampleSummary.analysisFailed -or $sampleSummary.internalFailures -or
+                $sampleSummary.compileErrors) {
+                throw "Sample $($sample.name) failed semantic validation; see its report.md"
+            }
         }
     }
 }

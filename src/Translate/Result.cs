@@ -16,6 +16,8 @@ namespace cs2r.Pipeline;
 /// </summary>
 internal static class ResultLowering
 {
+    private static List<string>? _activeGaps;
+
     public static IReadOnlyCollection<string> Run(IReadOnlyList<IrModule> modules,
         HashSet<ISymbol>? fallibleSymbols = null)
     {
@@ -73,6 +75,7 @@ internal static class ResultLowering
 
     private static IrFunction LowerFn(IrFunction fn, HashSet<ISymbol> fallible, SortedSet<string> variants)
     {
+        _activeGaps = fn.Gaps;
         // A fallible fn runs its whole body in a `Result` context (returns -> Ok, throws -> Err, fallible
         // calls -> `?`); a non-fallible fn that only holds a try/catch keeps its signature — but its
         // try body still becomes a `Result`-returning closure, so the try body is rewritten in-context.
@@ -80,7 +83,8 @@ internal static class ResultLowering
         var body = fn.Body.Select(s => RewriteStmt(s, fallible, variants, resultCtx)).ToList();
         if (!fn.IsFallible) return fn with { Body = body };
 
-        if (fn.ReturnType is UnitType) body.Add(new ReturnStmt(OkValue(null))); // `return Ok(());`
+        if (fn.ReturnType is UnitType && body.LastOrDefault() is not ReturnStmt)
+            body.Add(new ReturnStmt(OkValue(null))); // `return Ok(());`
 
         return fn with { Body = body, ReturnType = new ResultType(fn.ReturnType) };
     }
@@ -142,6 +146,17 @@ internal static class ResultLowering
 
             case BlockStmt blk:
                 return blk with { Stmts = blk.Stmts.Select(x => RewriteStmt(x, f, variants, resultCtx)).ToList() };
+            case MatchStmt ms:
+                return ms with
+                {
+                    Scrutinee = Wrap(ms.Scrutinee, f),
+                    Arms = ms.Arms
+                        .Select(arm => arm with
+                        {
+                            Body = arm.Body.Select(x => RewriteStmt(x, f, variants, resultCtx)).ToList()
+                        })
+                        .ToList()
+                };
 
             // A try body runs inside a `Result`-returning closure -> always a Result context. The catch
             // handlers and `finally` run in the enclosing method's context. `MethodFallible` records
@@ -255,14 +270,55 @@ internal static class ResultLowering
 
             case LetExpr le:
                 return le with { Init = Wrap(le.Init, f), Body = Wrap(le.Body, f) };
-
+            case RangeExpr re:
+                return re with { Start = Wrap(re.Start, f), End = Wrap(re.End, f) };
+            case SliceRangeExpr sr:
+                return sr with { Recv = Wrap(sr.Recv, f), End = Wrap(sr.End, f) };
+            case MatchExpr me:
+                return me with
+                {
+                    Scrutinee = Wrap(me.Scrutinee, f),
+                    Arms = me.Arms
+                        .Select(arm => arm with
+                        {
+                            Guard = arm.Guard is null ? null : Wrap(arm.Guard, f),
+                            Body = Wrap(arm.Body, f)
+                        })
+                        .ToList()
+                };
+            case BlockExpr be:
+                return be with
+                {
+                    Stmts = be.Stmts.Select(statement => WrapStmt(statement, f)).ToList(),
+                    Result = Wrap(be.Result, f)
+                };
             case IntrinsicExpr ic:
                 return ic with { Args = ic.Args.Select(a => Wrap(a, f)).ToList() };
+            case ClosureExpr closure:
+                if (FallibilityAnalysis.ExprCalls(closure.Body, f))
+                {
+                    _activeGaps?.Add(
+                        "result: fallible call inside lambda cannot propagate through the closure boundary");
+                    return new RawExpr("todo!(\"fallible call inside lambda\")") { Type = closure.Type };
+                }
+                return closure;
 
             default:
-                return e; // literals, refs, closures (no `?` across a closure boundary)
+                return e; // literals and references
         }
     }
+
+    private static IrStmt WrapStmt(IrStmt statement, HashSet<ISymbol> fallible) => statement switch
+    {
+        LetStmt letStmt when letStmt.Init is not null => letStmt with { Init = Wrap(letStmt.Init, fallible) },
+        AssignStmt assign => assign with
+        {
+            Target = Wrap(assign.Target, fallible),
+            Value = Wrap(assign.Value, fallible)
+        },
+        ExprStmt expression => expression with { Expr = Wrap(expression.Expr, fallible) },
+        _ => statement
+    };
 
     private static bool IsFallible(IMethodSymbol? symbol, HashSet<ISymbol> fallible) =>
         symbol is not null && (fallible.Contains(symbol) || fallible.Contains(symbol.OriginalDefinition));

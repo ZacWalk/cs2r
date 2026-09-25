@@ -123,7 +123,14 @@ internal sealed partial class Translate
                 result = Call(Recv(), "contains_key", RefArgs());
                 return true;
             case ("Dictionary", "Remove"):
-                result = Call(Recv(), "remove", RefArgs());
+                if (inv.ArgumentList.Arguments.Count != 1)
+                {
+                    result = TodoGap("Dictionary.Remove(key, out value)", inv, PrimType.Bool);
+                    return true;
+                }
+
+                var removed = new MethodCallExpr(Recv(), "remove", RefArgs(), null);
+                result = new MethodCallExpr(removed, "is_some", Array.Empty<IrExpr>(), null) { Type = PrimType.Bool };
                 return true;
             case ("Dictionary", "Clear"):
                 result = Call(Recv(), "clear", Args());
@@ -283,20 +290,9 @@ internal sealed partial class Translate
                     new MethodCallExpr(arg, "as_str", Array.Empty<IrExpr>(), null) { Type = new StringType() }
                 }, null) { Type = PrimType.Bool };
 
-        // `s.IndexOf(needle, StringComparison)` -> byte index or -1: `s.find(needle.as_str()).map(|i| i
-        // as i32).unwrap_or(-1)` (`str::find` returns `Option<usize>`).
         IrExpr IndexOf()
         {
-            var argStr = new MethodCallExpr(arg, "as_str", Array.Empty<IrExpr>(), null) { Type = new StringType() };
-            var find = new MethodCallExpr(recv, "find", new List<IrExpr> { argStr }, null);
-            var map = new MethodCallExpr(find, "map",
-                new List<IrExpr>
-                {
-                    new ClosureExpr(new List<string> { "i" },
-                        new CastExpr(new LocalRef("i") { Type = PrimType.USize }, PrimType.I32))
-                }, null);
-            return new MethodCallExpr(map, "unwrap_or", new List<IrExpr> { new LiteralExpr("-1") }, null)
-                { Type = PrimType.I32 };
+            return new IntrinsicExpr("index_of_utf16", [recv, arg]) { Type = PrimType.I32 };
         }
 
         result = ma.Name.Identifier.Text switch
@@ -311,9 +307,8 @@ internal sealed partial class Translate
         return result is not null;
     }
 
-    // `s.Substring(start)` -> `s[start..].to_string()`; `s.Substring(start, len)` ->
-    // `s[start..start+len].to_string()`. Byte-indexed, matching the ASCII string algorithms in the
-    // corpus; a `SliceExpr` over a `StringType` receiver already renders the trailing `.to_string()`.
+    // C# string indices count UTF-16 code units. Encode and decode around the slice so non-ASCII
+    // strings keep C#'s position semantics instead of Rust's byte offsets.
     private bool TryMapStringSubstring(InvocationExpressionSyntax inv, out IrExpr? result)
     {
         result = null;
@@ -325,15 +320,17 @@ internal sealed partial class Translate
         if (args.Count is not (1 or 2)) return false;
 
         var recv = LowerExpr(ma.Expression);
-        IrExpr start = new CastExpr(LowerExpr(args[0].Expression), PrimType.USize) { Type = PrimType.USize };
-        IrExpr? end = null;
-        if (args.Count == 2)
+        var intrinsicArgs = new List<IrExpr>
         {
-            var len = new CastExpr(LowerExpr(args[1].Expression), PrimType.USize) { Type = PrimType.USize };
-            end = new BinaryExpr("+", start, len) { Type = PrimType.USize };
-        }
+            recv,
+            LowerExpr(args[0].Expression)
+        };
+        if (args.Count == 2)
+            intrinsicArgs.Add(LowerExpr(args[1].Expression));
 
-        result = new SliceExpr(recv, start, end) { Type = new StringType() };
+        result = new IntrinsicExpr(
+            args.Count == 1 ? "substring_utf16" : "substring_utf16_len", intrinsicArgs)
+            { Type = new StringType() };
         return true;
     }
 
@@ -424,6 +421,66 @@ internal sealed partial class Translate
         return result is not null;
     }
 
+    private RawExpr TodoGap(string what, ExpressionSyntax site, RustType type)
+    {
+        Notes.Add($"{what}: `{Trunc(site.ToString())}`");
+        return new RawExpr($"todo!(\"{what}\")") { Type = type };
+    }
+
+    private bool TryMapMathRoundSign(InvocationExpressionSyntax invocation, string name, out IrExpr? result)
+    {
+        result = null;
+        var arguments = invocation.ArgumentList.Arguments;
+        var symbol = _model.GetSymbolInfo(invocation).Symbol as IMethodSymbol;
+        var parameterType = symbol is { Parameters.Length: >= 1 }
+            ? symbol.Parameters[0].Type.SpecialType
+            : SpecialType.None;
+
+        if (name == "Round")
+        {
+            if (parameterType != SpecialType.System_Double)
+            {
+                result = TodoGap("Math.Round (decimal overload)", invocation, PrimType.F64);
+                return true;
+            }
+
+            if (arguments.Count == 1)
+            {
+                result = new IntrinsicExpr("round_ties_even", [LowerExpr(arguments[0].Expression)])
+                    { Type = PrimType.F64 };
+                return true;
+            }
+
+            if (arguments.Count == 2
+                && symbol?.Parameters is [_, { Type.Name: "MidpointRounding" }]
+                && _model.GetConstantValue(arguments[1].Expression) is
+                    { HasValue: true, Value: 0 or 1 } mode)
+            {
+                result = new IntrinsicExpr(
+                    Convert.ToInt32(mode.Value) == 1 ? "round" : "round_ties_even",
+                    [LowerExpr(arguments[0].Expression)]) { Type = PrimType.F64 };
+                return true;
+            }
+
+            result = TodoGap("Math.Round (digits or unsupported MidpointRounding)", invocation, PrimType.F64);
+            return true;
+        }
+
+        if (parameterType is SpecialType.System_Double or SpecialType.System_Single)
+        {
+            result = new IntrinsicExpr("float_sign", [LowerExpr(arguments[0].Expression)]) { Type = PrimType.I32 };
+            return true;
+        }
+
+        if (parameterType == SpecialType.System_Decimal)
+        {
+            result = TodoGap("Math.Sign (decimal overload)", invocation, PrimType.I32);
+            return true;
+        }
+
+        return false;
+    }
+
     // Recognizes `Math.X(...)` / `System.Math.X(...)` and maps to an IntrinsicExpr.
     private bool TryMapMath(InvocationExpressionSyntax inv, out IrExpr? result)
     {
@@ -439,6 +496,9 @@ internal sealed partial class Translate
         if (qualifier != "Math") return false;
 
         var name = m.Name.Identifier.Text;
+        if (name is "Round" or "Sign" && TryMapMathRoundSign(inv, name, out result))
+            return true;
+
         var rust = name switch
         {
             "Sign" => "signum",
@@ -446,7 +506,6 @@ internal sealed partial class Translate
             "Sqrt" => "sqrt",
             "Floor" => "floor",
             "Ceiling" => "ceil",
-            "Round" => "round",
             "Truncate" => "trunc",
             "Max" => "max",
             "Min" => "min",

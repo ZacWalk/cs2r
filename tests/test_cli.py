@@ -122,6 +122,67 @@ class TranslatorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, 'braces {}, \\ " and \u00e9\U0001f600\n')
 
+    def test_console_bool_uses_clr_casing(self):
+        source = self.source("""
+            using System;
+            static class Program
+            {
+                static void Main()
+                {
+                    Console.WriteLine(true);
+                    Console.WriteLine(false);
+                }
+            }
+        """)
+        result = run(self.compile_rust(source))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "True\nFalse\n")
+
+    def test_single_file_keeps_common_global_usings(self):
+        source = self.source("""
+            static class Program
+            {
+                static void Main() => Console.WriteLine(Math.Max(3, 4));
+            }
+        """)
+        result = run(self.compile_rust(source))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "4\n")
+
+    def test_main_with_args_uses_process_arguments(self):
+        source = self.source("""
+            using System;
+            static class Program
+            {
+                static int Main(string[] args)
+                {
+                    Console.WriteLine(args.Length);
+                    return 0;
+                }
+            }
+        """)
+        program = self.compile_rust(source)
+        result = run(program, "one", "two")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "2\n")
+
+    def test_checked_integer_addition_panics_instead_of_wrapping(self):
+        source = self.source("""
+            using System;
+            static class Program
+            {
+                static int CheckedAdd(int left, int right)
+                {
+                    checked { return left + right; }
+                }
+
+                static void Main() => Console.WriteLine(CheckedAdd(int.MaxValue, 1));
+            }
+        """)
+        result = run(self.compile_rust(source))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("OverflowException", result.stderr)
+
     def test_source_defined_console_is_not_the_framework_console(self):
         source = self.source("""
             namespace System;

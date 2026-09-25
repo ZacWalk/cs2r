@@ -78,6 +78,20 @@ internal sealed class SmartPointerLowering
                 st.Methods[i] = fn with { Body = body };
             }
         }
+
+        foreach (var module in modules)
+        {
+            _enclosing = string.Empty;
+            for (var i = 0; i < module.Functions.Count; i++)
+            {
+                var function = module.Functions[i];
+                BeginMethod(function);
+                module.Functions[i] = function with
+                {
+                    Body = function.Body.Select(RewriteStmt).ToList()
+                };
+            }
+        }
     }
 
     // ---- Per-method setup -------------------------------------------------
@@ -97,6 +111,62 @@ internal sealed class SmartPointerLowering
 
         SeedLocalTypes(fn.Body);
         foreach (var s in fn.Body) InferLocalStrategies(s);
+
+        bool changed;
+        do
+        {
+            changed = false;
+            PropagateAliasStrategies(fn.Body, ref changed);
+        } while (changed);
+
+        foreach (var parameter in fn.Params)
+            if (_paramStrat.TryGetValue(parameter.Name, out var strategy))
+                parameter.Strategy = strategy;
+    }
+
+    private void PropagateAliasStrategies(IReadOnlyList<IrStmt> body, ref bool changed)
+    {
+        foreach (var statement in body)
+        {
+            switch (statement)
+            {
+                case LetStmt letStmt when _localStrat.TryGetValue(letStmt.Name, out var wanted)
+                                          && IsWrapped(wanted):
+                    switch (letStmt.Init)
+                    {
+                        case ParamRef parameter
+                            when _paramStrat.TryGetValue(parameter.Name, out var currentParam)
+                                 && currentParam != wanted:
+                            _paramStrat[parameter.Name] = wanted;
+                            changed = true;
+                            break;
+                        case LocalRef local
+                            when _localStrat.TryGetValue(local.Name, out var currentLocal)
+                                 && currentLocal != wanted:
+                            _localStrat[local.Name] = wanted;
+                            changed = true;
+                            break;
+                    }
+                    break;
+                case IfStmt ifStatement:
+                    PropagateAliasStrategies(ifStatement.Then, ref changed);
+                    if (ifStatement.Else is not null)
+                        PropagateAliasStrategies(ifStatement.Else, ref changed);
+                    break;
+                case WhileStmt whileStatement:
+                    PropagateAliasStrategies(whileStatement.Body, ref changed);
+                    break;
+                case ForRangeStmt forStatement:
+                    PropagateAliasStrategies(forStatement.Body, ref changed);
+                    break;
+                case ForEachStmt forEachStatement:
+                    PropagateAliasStrategies(forEachStatement.Body, ref changed);
+                    break;
+                case BlockStmt block:
+                    PropagateAliasStrategies(block.Stmts, ref changed);
+                    break;
+            }
+        }
     }
 
     private void SeedLocalTypes(IReadOnlyList<IrStmt> body)
@@ -176,12 +246,38 @@ internal sealed class SmartPointerLowering
                 InferFromExpr(m.Receiver);
                 foreach (var a in m.Args) InferFromExpr(a);
                 break;
+            case CallExpr c:
+                if (c.Receiver is not null) InferFromExpr(c.Receiver);
+                foreach (var argument in c.Args) InferFromExpr(argument);
+                break;
+            case FieldAccess field:
+                InferFromExpr(field.Receiver);
+                break;
+            case IndexAccess index:
+                InferFromExpr(index.Receiver);
+                InferFromExpr(index.Index);
+                break;
             case BinaryExpr b:
                 InferFromExpr(b.Left);
                 InferFromExpr(b.Right);
                 break;
             case CastExpr c: InferFromExpr(c.Operand); break;
             case LetCondExpr lc: InferFromExpr(lc.Source); break;
+            case CondExpr conditional:
+                InferFromExpr(conditional.Cond);
+                InferFromExpr(conditional.Then);
+                InferFromExpr(conditional.Else);
+                break;
+            case TupleExpr tuple:
+                foreach (var item in tuple.Items) InferFromExpr(item);
+                break;
+            case ArrayInitExpr array:
+                foreach (var item in array.Elems) InferFromExpr(item);
+                break;
+            case BlockExpr block:
+                foreach (var statement in block.Stmts) InferLocalStrategies(statement);
+                InferFromExpr(block.Result);
+                break;
         }
     }
 

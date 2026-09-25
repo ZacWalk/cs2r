@@ -176,12 +176,21 @@ internal sealed partial class Translate
             case LockStatementSyntax ls:
                 return new BlockStmt(LowerBlock(ls.Statement));
 
-            // `checked { body }` / `unchecked { body }` -> the body as a plain block. Rust checks
-            // integer overflow in debug builds (matching C# `checked`, which throws on overflow); the
-            // silent-wrap semantics of `unchecked` are not modelled, but the common non-overflowing
-            // case is faithful, and this is far better than gapping the whole method.
             case CheckedStatementSyntax cks:
-                return new BlockStmt(LowerBlock(cks.Block));
+            {
+                var previous = _checkedContext;
+                _checkedContext = cks.Keyword.IsKind(SyntaxKind.CheckedKeyword)
+                    ? Math.Max(previous, 0) + 1
+                    : -1;
+                try
+                {
+                    return new BlockStmt(LowerBlock(cks.Block));
+                }
+                finally
+                {
+                    _checkedContext = previous;
+                }
+            }
 
             case EmptyStatementSyntax:
                 return new BlockStmt(Array.Empty<IrStmt>());
@@ -466,6 +475,10 @@ internal sealed partial class Translate
                          && value.Type is PrimType rp && IsIntName(rp.Name) && lp.Name != rp.Name)
                     value = new CastExpr(value, target.Type) { Type = target.Type };
 
+                if (asn.OperatorToken.Text is "+=" or "-=" or "*=" or "/=" or "%=" or "<<=" or ">>="
+                    && TryLowerWrappingUpdate(target, asn.OperatorToken.Text[..^1], value) is { } update)
+                    return update;
+
                 return new AssignStmt(target, asn.OperatorToken.Text, value);
             }
 
@@ -478,12 +491,10 @@ internal sealed partial class Translate
                 return dr!;
 
             case PostfixUnaryExpressionSyntax pfx when pfx.OperatorToken.Text is "++" or "--":
-                return new AssignStmt(LowerExpr(pfx.Operand), pfx.OperatorToken.Text == "++" ? "+=" : "-=",
-                    new LiteralExpr("1"));
+                return LowerIncDec(LowerExpr(pfx.Operand), pfx.OperatorToken.Text);
 
             case PrefixUnaryExpressionSyntax prx when prx.OperatorToken.Text is "++" or "--":
-                return new AssignStmt(LowerExpr(prx.Operand), prx.OperatorToken.Text == "++" ? "+=" : "-=",
-                    new LiteralExpr("1"));
+                return LowerIncDec(LowerExpr(prx.Operand), prx.OperatorToken.Text);
 
             default:
                 return new ExprStmt(LowerExpr(expr));
@@ -551,6 +562,28 @@ internal sealed partial class Translate
         var j = new CastExpr(t1.Index, PrimType.USize) { Type = PrimType.USize };
         result = new ExprStmt(new MethodCallExpr(t0.Receiver, "swap", new IrExpr[] { i, j }, null));
         return true;
+    }
+
+    private IrStmt? TryLowerWrappingUpdate(IrExpr target, string op, IrExpr value)
+    {
+        var prefix = new List<IrStmt>();
+        if (!TryStablePlace(target, prefix, out var place))
+            return null;
+
+        var update = WrappedUpdateValue(place, op, value);
+        if (update is null)
+            return null;
+
+        prefix.Add(new AssignStmt(place, "=", update));
+        return prefix.Count == 1 ? prefix[0] : new BlockStmt(prefix);
+    }
+
+    private IrStmt LowerIncDec(IrExpr target, string token)
+    {
+        var op = token == "++" ? "+" : "-";
+        var one = new LiteralExpr("1") { Type = PrimType.I32 };
+        return TryLowerWrappingUpdate(target, op, one)
+               ?? new AssignStmt(target, token == "++" ? "+=" : "-=", new LiteralExpr("1"));
     }
 
     // True for Rust fixed-width / pointer-width integer type names (used to gate width casts).

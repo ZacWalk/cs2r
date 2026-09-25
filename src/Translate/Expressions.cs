@@ -13,6 +13,29 @@ internal sealed partial class Translate
     {
         var value = LowerExprCore(e);
         var ti = _model.GetTypeInfo(e);
+
+        if (ti.Type is not null
+            && ti.ConvertedType is not null
+            && IsNumericSpecialType(ti.Type.SpecialType)
+            && IsNumericSpecialType(ti.ConvertedType.SpecialType)
+            && ti.Type.SpecialType != ti.ConvertedType.SpecialType)
+        {
+            var source = LowerType(ti.Type);
+            var target = LowerType(ti.ConvertedType);
+            if (source is PrimType && target is PrimType && source != target)
+                value = new CastExpr(value, target) { Type = target };
+        }
+
+        if (ti.Type is INamedTypeSymbol leaf
+            && ti.ConvertedType is INamedTypeSymbol convertedBase
+            && TryGetHierarchyVariant(leaf, out var enumName, out var variantName)
+            && SymbolEqualityComparer.Default.Equals(
+                leaf.BaseType?.OriginalDefinition, convertedBase.OriginalDefinition))
+        {
+            var boxed = new CallExpr("Box::new", [value]) { Type = new BoxType(value.Type) };
+            return new CallExpr($"{enumName}::{variantName}", [boxed]) { Type = new NamedType(enumName) };
+        }
+
         if (ti.Type is { TypeKind: not (TypeKind.Interface or TypeKind.Error) }
             && ti.ConvertedType is INamedTypeSymbol { TypeKind: TypeKind.Interface } conv
             && !SymbolEqualityComparer.Default.Equals(ti.Type, ti.ConvertedType)
@@ -32,6 +55,39 @@ internal sealed partial class Translate
             return new CallExpr("Some", new List<IrExpr> { value }) { Type = new OptionType(LowerType(und)) };
 
         return value;
+    }
+
+    private static bool IsNumericSpecialType(SpecialType type) =>
+        type is SpecialType.System_SByte or SpecialType.System_Byte
+            or SpecialType.System_Int16 or SpecialType.System_UInt16
+            or SpecialType.System_Int32 or SpecialType.System_UInt32
+            or SpecialType.System_Int64 or SpecialType.System_UInt64
+            or SpecialType.System_Char
+            or SpecialType.System_Single or SpecialType.System_Double
+            or SpecialType.System_Decimal;
+
+    private static bool IsOverflowCheckedCast(RustType? source, RustType target)
+    {
+        if (source is not PrimType sourcePrim || target is not PrimType targetPrim
+            || sourcePrim.Name == targetPrim.Name)
+            return false;
+
+        if (sourcePrim.Name is "f32" or "f64")
+            return targetPrim.Name != "f64";
+        if (targetPrim.Name is "f32")
+            return sourcePrim.Name == "f64";
+        if (targetPrim.Name == "f64")
+            return false;
+        var sourceName = sourcePrim.Name == "char" ? "u16" : sourcePrim.Name;
+        var targetName = targetPrim.Name == "char" ? "u16" : targetPrim.Name;
+        if (!IsIntName(sourceName) || !IsIntName(targetName))
+            return false;
+
+        var sourceRank = IntWidthRank(sourceName);
+        var targetRank = IntWidthRank(targetName);
+        return sourceRank > targetRank
+               || sourceRank == targetRank
+               && (sourceName.StartsWith('u') != targetName.StartsWith('u'));
     }
 
     private IrExpr LowerExprCore(ExpressionSyntax e)
@@ -112,7 +168,9 @@ internal sealed partial class Translate
                     // -> the trait accessor call `self.__field()` (a trait can't touch struct fields).
                     IFieldSymbol { IsStatic: false, IsConst: false } when _baseFieldAccessors.Contains(name) =>
                         new MethodCallExpr(SelfExpr(), Naming.WithPrefix("__", name), Array.Empty<IrExpr>(), null) { Type = t },
-                    IFieldSymbol => Coerce(new FieldAccess(SelfExpr(), name) { Type = DeclaredOptionType(sym, t) }, e),
+                    IFieldSymbol field =>
+                        Coerce(new FieldAccess(SelfExpr(), FieldRustName(field, name))
+                            { Type = DeclaredOptionType(sym, t) }, e),
                     // A bare read of a STATIC property of the enclosing type has no receiver: it lowers
                     // to the same receiver-less function its `Type.Prop` reads use. Without this it
                     // emitted `self.prop()` inside a static fn (E0424).
@@ -146,7 +204,8 @@ internal sealed partial class Translate
                 var msym = _model.GetSymbolInfo(ma).Symbol;
                 return msym is IPropertySymbol prop
                     ? LowerPropertyRef(SelfExpr(), prop, snake, t)
-                    : new FieldAccess(SelfExpr(), snake) { Type = DeclaredOptionType(msym, t) };
+                    : new FieldAccess(SelfExpr(), FieldRustName(msym, snake))
+                        { Type = DeclaredOptionType(msym, t) };
             }
 
             // `int.MaxValue` / `double.Epsilon` / ... -> Rust associated constants.
@@ -302,6 +361,11 @@ internal sealed partial class Translate
 
                 if ((member == "Length" || member == "Count") && IsCollectionType(recv.Type))
                 {
+                    if (member == "Length" && recv.Type is StringType)
+                    {
+                        return new IntrinsicExpr("string_length_utf16", [recv]) { Type = PrimType.I32 };
+                    }
+
                     var len = new MethodCallExpr(recv, "len", Array.Empty<IrExpr>(), null) { Type = PrimType.USize };
                     return new CastExpr(len, PrimType.I32) { Type = PrimType.I32 };
                 }
@@ -343,7 +407,8 @@ internal sealed partial class Translate
 
                 return msym is IPropertySymbol prop
                     ? LowerPropertyRef(recv, prop, snake, t)
-                    : new FieldAccess(recv, snake) { Type = DeclaredOptionType(msym, t) };
+                    : new FieldAccess(recv, FieldRustName(msym, snake))
+                        { Type = DeclaredOptionType(msym, t) };
             }
 
             case ThisExpressionSyntax:
@@ -351,6 +416,22 @@ internal sealed partial class Translate
 
             case ParenthesizedExpressionSyntax par:
                 return LowerExpr(par.Expression);
+
+            case CheckedExpressionSyntax checkedExpression:
+            {
+                var previous = _checkedContext;
+                _checkedContext = checkedExpression.Keyword.IsKind(SyntaxKind.CheckedKeyword)
+                    ? Math.Max(previous, 0) + 1
+                    : -1;
+                try
+                {
+                    return LowerExpr(checkedExpression.Expression);
+                }
+                finally
+                {
+                    _checkedContext = previous;
+                }
+            }
 
             // `await expr` -> `expr`. The transpiler lowers to blocking, single-threaded code, so an
             // await is a no-op: the awaited value (with `Task<T>` erased to `T`) is already the result.
@@ -411,19 +492,41 @@ internal sealed partial class Translate
                 return objectCast!;
 
             case BinaryExpressionSyntax bin:
-                return LowerBinary(bin, t);
+                return LowerBinary(
+                    bin,
+                    _model.GetTypeInfo(bin).Type is { } operationType ? LowerType(operationType) : t);
 
             case PrefixUnaryExpressionSyntax { OperatorToken.Text: "++" or "--" } preInc:
-                // `++x` / `--x` in value position -> a macro yielding the NEW value.
-                return new CallExpr(preInc.OperatorToken.Text == "++" ? "pre_inc!" : "pre_dec!",
-                    new List<IrExpr> { LowerExpr(preInc.Operand) }) { Type = t };
+            {
+                var target = LowerExpr(preInc.Operand);
+                var op = preInc.OperatorToken.Text == "++" ? "+" : "-";
+                return LowerUpdateValue(target, op, new LiteralExpr("1") { Type = PrimType.I32 }, false, t)
+                       ?? new CallExpr(op == "+" ? "pre_inc!" : "pre_dec!", new List<IrExpr> { target }) { Type = t };
+            }
 
             case PrefixUnaryExpressionSyntax pre:
-                if (Standalone && pre.IsKind(SyntaxKind.UnaryMinusExpression) && t is PrimType { Name: "i32" })
+                if (pre.IsKind(SyntaxKind.UnaryMinusExpression)
+                    && t is PrimType integer
+                    && IsIntName(integer.Name))
                 {
-                    if (_model.GetConstantValue(pre) is { HasValue: true, Value: int.MinValue })
+                    if (integer.Name == "i32"
+                        && _model.GetConstantValue(pre) is { HasValue: true, Value: int.MinValue })
                         return new LiteralExpr("i32::MIN") { Type = t };
-                    return new CallExpr("i32::wrapping_neg", [LowerExpr(pre.Operand)]) { Type = t };
+
+                    var operand = new CastExpr(LowerExpr(pre.Operand), integer) { Type = integer };
+                    var receiver = new CallExpr($"std::borrow::Borrow::<{integer.Name}>::borrow",
+                        [new UnaryExpr("&", operand) { Type = integer }]) { Type = integer };
+                    var negative = new MethodCallExpr(
+                        receiver, ArithmeticChecked() ? "checked_neg" : "wrapping_neg",
+                        Array.Empty<IrExpr>(), null)
+                        { Type = ArithmeticChecked() ? new OptionType(integer) : integer };
+                    return ArithmeticChecked()
+                        ? new MethodCallExpr(
+                            negative,
+                            "expect",
+                            [new RawExpr("\"OverflowException\"") { Type = new StringType() }],
+                            null) { Type = t }
+                        : negative;
                 }
                 // C# `~x` (bitwise complement) is Rust `!x` (Rust `!` is bitwise NOT on integers).
                 return new UnaryExpr(pre.OperatorToken.Text == "~" ? "!" : pre.OperatorToken.Text,
@@ -433,6 +536,13 @@ internal sealed partial class Translate
             {
                 var castTarget = LowerType(TypeOf(cast.Type));
                 var castOperand = LowerExpr(cast.Expression);
+
+                if (ArithmeticChecked()
+                    && IsOverflowCheckedCast(castOperand.Type, castTarget))
+                {
+                    Notes.Add($"checked conversion: `{Trunc(cast.ToString())}`");
+                    return new RawExpr("todo!(\"checked numeric conversion\")") { Type = t };
+                }
 
                 // A cast to a DELEGATE type (`(Func<T,R>)expr`) has no Rust `as` form: delegates lower
                 // to `Box<dyn Fn..>`, and `x as impl Fn(..) + 'static` does not even parse. The value is
@@ -611,15 +721,16 @@ internal sealed partial class Translate
                 var ctorSymbol = _model.GetSymbolInfo(oc).Symbol as IMethodSymbol;
                 AppendOmittedDefaults(args, ctorSymbol, oc.ArgumentList);
                 if (ctorSymbol is not null) CoerceArgsToParams(args, ctorSymbol, oc.ArgumentList);
-                var nt = t as NamedType
+                var nt = createdRustType as NamedType
                          ?? LowerType(TypeOf(oc.Type)) as NamedType
                          ?? new NamedType(SimpleTypeName(oc.Type));
 
                 // Overloaded constructors are renamed (`new_2`, ...) -> call the associated fn directly.
                 var ocCtor = MethodName(ctorSymbol, "new");
                 return ocCtor == "new"
-                    ? new NewExpr(nt, args, ctorSymbol) { Type = t }
-                    : new CallExpr($"{nt.Name}::{ocCtor}", args) { Type = t, Symbol = ctorSymbol };
+                    ? new NewExpr(nt, args, ctorSymbol) { Type = createdRustType }
+                    : new CallExpr($"{nt.Name}::{ocCtor}", args)
+                        { Type = createdRustType, Symbol = ctorSymbol };
             }
 
             case InvocationExpressionSyntax inv:
@@ -629,9 +740,12 @@ internal sealed partial class Translate
                 return LowerExpr(sfx.Operand);
 
             case PostfixUnaryExpressionSyntax { OperatorToken.Text: "++" or "--" } postInc:
-                // `x++` / `x--` in value position -> a macro yielding the OLD value.
-                return new CallExpr(postInc.OperatorToken.Text == "++" ? "post_inc!" : "post_dec!",
-                    new List<IrExpr> { LowerExpr(postInc.Operand) }) { Type = t };
+            {
+                var target = LowerExpr(postInc.Operand);
+                var op = postInc.OperatorToken.Text == "++" ? "+" : "-";
+                return LowerUpdateValue(target, op, new LiteralExpr("1") { Type = PrimType.I32 }, true, t)
+                       ?? new CallExpr(op == "+" ? "post_inc!" : "post_dec!", new List<IrExpr> { target }) { Type = t };
+            }
 
             case ElementAccessExpressionSyntax ea:
             {
@@ -647,8 +761,8 @@ internal sealed partial class Translate
                     && TryLowerRangeSlice(indexed, sliceRange, t, out var sliced))
                     return sliced!;
 
-                // C# `str[i]` yields a `char`; Rust `String`/`&str` can't be indexed by `usize`.
-                // Lower to `str.as_bytes()[i] as char` (O(1), correct for the ASCII corpus).
+                // C# string indices count UTF-16 code units. Rust `char` can represent every non-surrogate
+                // code unit; the intrinsic panics loudly for a surrogate-half result.
                 if (ea.ArgumentList.Arguments.Count == 1
                     && indexed.Type is StringType
                     && ea.ArgumentList.Arguments[0].Expression is not RangeExpressionSyntax)
@@ -657,10 +771,8 @@ internal sealed partial class Translate
                     IrExpr strIdx;
                     if (idxExpr is PrefixUnaryExpressionSyntax { OperatorToken.Text: "^" } strFromEnd)
                     {
-                        var lenI32 =
-                            new CastExpr(
-                                new MethodCallExpr(indexed, "len", Array.Empty<IrExpr>(), null)
-                                    { Type = PrimType.USize }, PrimType.I32) { Type = PrimType.I32 };
+                        var lenI32 = new IntrinsicExpr("string_length_utf16", [indexed])
+                            { Type = PrimType.I32 };
                         strIdx = new BinaryExpr("-", lenI32, LowerExpr(strFromEnd.Operand)) { Type = PrimType.I32 };
                     }
                     else
@@ -668,9 +780,8 @@ internal sealed partial class Translate
                         strIdx = LowerExpr(idxExpr);
                     }
 
-                    var bytes = new MethodCallExpr(indexed, "as_bytes", Array.Empty<IrExpr>(), null);
-                    var theByte = new IndexAccess(bytes, strIdx) { Type = new PrimType("u8") };
-                    return new CastExpr(theByte, new PrimType("char")) { Type = new PrimType("char") };
+                    return new IntrinsicExpr("string_index_utf16", [indexed, strIdx])
+                        { Type = new PrimType("char") };
                 }
 
                 foreach (var idxArg in ea.ArgumentList.Arguments)
@@ -847,7 +958,28 @@ internal sealed partial class Translate
             {
                 var target = LowerExpr(asn.Left);
                 var value = OptionCoerce(target.Type, LowerExpr(asn.Right));
-                return new BlockExpr(new List<IrStmt> { new AssignStmt(target, "=", value) }, target) { Type = t };
+                var stmts = new List<IrStmt>();
+                if (!TryStablePlace(target, stmts, out var place))
+                    return UnsupportedPlace(t);
+
+                stmts.Add(new AssignStmt(place, "=", value));
+                return new BlockExpr(stmts, place) { Type = t };
+            }
+
+            case AssignmentExpressionSyntax asn when asn.OperatorToken.Text is "+=" or "-=" or "*=" or "/=" or "%=":
+            {
+                var target = LowerExpr(asn.Left);
+                var value = LowerExpr(asn.Right);
+                var op = asn.OperatorToken.Text[..1];
+                if (LowerUpdateValue(target, op, value, false, t) is { } updated)
+                    return updated;
+
+                var stmts = new List<IrStmt>();
+                if (!TryStablePlace(target, stmts, out var place))
+                    return UnsupportedPlace(t);
+
+                stmts.Add(new AssignStmt(place, asn.OperatorToken.Text, value));
+                return new BlockExpr(stmts, place) { Type = t };
             }
 
             default:
@@ -860,6 +992,145 @@ internal sealed partial class Translate
     // (its params may be borrowed where the delegate's are owned), so bind it through a closure whose
     // parameters take the DELEGATE's shape and adapt at the call. `staticPath` names a static callee;
     // null means an instance method on `self`.
+    private RawExpr UnsupportedPlace(RustType type)
+    {
+        Notes.Add("expr: side-effecting lvalue receiver is not single-evaluable");
+        return new RawExpr("todo!(\"unsupported: side-effecting lvalue receiver\")") { Type = type };
+    }
+
+    private bool ArithmeticChecked() =>
+        _checkedContext > 0
+        || (_checkedContext == 0 && _compilation?.Options.CheckOverflow == true);
+
+    private static bool IsPurePlace(IrExpr expression) => expression switch
+    {
+        LocalRef or ParamRef or SelfRef or LiteralExpr => true,
+        FieldAccess field => IsPurePlace(field.Receiver),
+        IndexAccess index => IsPurePlace(index.Receiver) && IsPurePlace(index.Index),
+        _ => false
+    };
+
+    private bool TryStablePlace(IrExpr target, List<IrStmt> prefix, out IrExpr place)
+    {
+        place = target;
+        if (IsPurePlace(target))
+            return true;
+
+        if (target is not IndexAccess index || !IsPurePlace(index.Receiver))
+            return false;
+
+        var indexType = index.Index.Type ?? PrimType.USize;
+        var temp = $"__idx{_placeTemp++}";
+        prefix.Add(new LetStmt(temp, indexType, index.Index, false));
+        place = index with { Index = new LocalRef(temp) { Type = indexType } };
+        return true;
+    }
+
+    private IrExpr? WrappedUpdateValue(IrExpr place, string op, IrExpr value)
+    {
+        if (place.Type is not PrimType type)
+            return null;
+
+        if (type.Name == "char")
+        {
+            if (op is not ("+" or "-"))
+                return null;
+
+            var u32 = new PrimType("u32");
+            var widened = new CallExpr($"u32::wrapping_{(op == "+" ? "add" : "sub")}",
+                [
+                    new CastExpr(place, u32) { Type = u32 },
+                    new CastExpr(value, u32) { Type = u32 }
+                ])
+                { Type = u32 };
+            var masked = new BinaryExpr("&", Paren(widened), new LiteralExpr("0xFFFF") { Type = u32 }) { Type = u32 };
+            var fromU32 = new CallExpr("char::from_u32", [masked]) { Type = type };
+            return new MethodCallExpr(fromU32, "unwrap", Array.Empty<IrExpr>(), null) { Type = type };
+        }
+
+        if (!IsIntName(type.Name))
+        {
+            if (type.Name is not ("f32" or "f64") || op is not ("+" or "-" or "*"))
+                return null;
+
+            var borrowed = new CallExpr($"std::borrow::Borrow::<{type.Name}>::borrow",
+                [new UnaryExpr("&", place) { Type = place.Type }]) { Type = type };
+            return new BinaryExpr(op, new UnaryExpr("*", borrowed) { Type = type },
+                new CastExpr(value, type) { Type = type }) { Type = type };
+        }
+
+        var operationType = type.Name is "i8" or "u8" or "i16" or "u16"
+            ? PrimType.I32
+            : type;
+
+        if (op is "<<" or ">>")
+        {
+            var countType = new PrimType("u32");
+            var count = new CastExpr(value, countType) { Type = countType };
+            var shifted = new CastExpr(place, operationType) { Type = operationType };
+            var borrowed = new CallExpr($"std::borrow::Borrow::<{operationType.Name}>::borrow",
+                [new UnaryExpr("&", shifted) { Type = operationType }]) { Type = operationType };
+            var shiftedResult = new MethodCallExpr(
+                borrowed, op == "<<" ? "wrapping_shl" : "wrapping_shr", [count], null)
+                { Type = operationType };
+            return operationType == type
+                ? shiftedResult
+                : new CastExpr(shiftedResult, type) { Type = type };
+        }
+
+        var method = op switch
+        {
+            "+" => "wrapping_add",
+            "-" => "wrapping_sub",
+            "*" => "wrapping_mul",
+            "%" => "wrapping_rem",
+            _ => null
+        };
+        if (method is null)
+            return null;
+
+        var promotedPlace = new CastExpr(place, operationType) { Type = operationType };
+        var receiver = new CallExpr($"std::borrow::Borrow::<{operationType.Name}>::borrow",
+            [new UnaryExpr("&", promotedPlace) { Type = operationType }]) { Type = operationType };
+        var promotedValue = new CastExpr(value, operationType) { Type = operationType };
+        var useChecked = ArithmeticChecked() && op != "%";
+        var checkedMethod = op switch
+        {
+            "+" => "checked_add",
+            "-" => "checked_sub",
+            "*" => "checked_mul",
+            "%" => "checked_rem",
+            _ => throw new InvalidOperationException(op)
+        };
+        IrExpr result = useChecked
+            ? new MethodCallExpr(
+                new MethodCallExpr(receiver, checkedMethod, [promotedValue], null)
+                    { Type = new OptionType(operationType) },
+                "expect", [new RawExpr("\"OverflowException\"") { Type = new StringType() }], null)
+                { Type = operationType }
+            : new MethodCallExpr(receiver, method, [promotedValue], null)
+                { Type = operationType };
+        return operationType == type
+            ? result
+            : new CastExpr(result, type) { Type = type };
+    }
+
+    private IrExpr? LowerUpdateValue(IrExpr target, string op, IrExpr value, bool returnOld, RustType resultType)
+    {
+        if (WrappedUpdateValue(target, op, value) is null)
+            return null;
+
+        var prefix = new List<IrStmt>();
+        if (!TryStablePlace(target, prefix, out var place))
+            return UnsupportedPlace(resultType);
+
+        var oldTemp = $"__old{_placeTemp++}";
+        var oldRef = new LocalRef(oldTemp) { Type = place.Type };
+        prefix.Add(new LetStmt(oldTemp, place.Type, place, false));
+        prefix.Add(new AssignStmt(place, "=", WrappedUpdateValue(oldRef, op, value)!));
+        return new BlockExpr(prefix, returnOld ? oldRef : place) { Type = resultType };
+    }
+
     private IrExpr LowerMethodGroup(IMethodSymbol method, RustType delegateType, string? staticPath)
     {
         // Without a known delegate shape there is nothing to adapt TO, so pass the function itself.
@@ -972,6 +1243,35 @@ internal sealed partial class Translate
 
     private IrExpr LowerBinary(BinaryExpressionSyntax bin, RustType t)
     {
+        if (bin.OperatorToken.Text is "==" or "!="
+            && !bin.Left.IsKind(SyntaxKind.NullLiteralExpression)
+            && !bin.Right.IsKind(SyntaxKind.NullLiteralExpression)
+            && _model.GetSymbolInfo(bin).Symbol is not IMethodSymbol
+            {
+                MethodKind: MethodKind.UserDefinedOperator,
+                DeclaringSyntaxReferences.Length: > 0
+            })
+        {
+            var leftType = _model.GetTypeInfo(bin.Left).Type;
+            var rightType = _model.GetTypeInfo(bin.Right).Type;
+            var referenceType = leftType?.IsReferenceType == true
+                ? leftType
+                : rightType?.IsReferenceType == true
+                    ? rightType
+                    : null;
+            if (referenceType is not null
+                && referenceType.SpecialType != SpecialType.System_String
+                && referenceType is not INamedTypeSymbol
+                {
+                    Name: "Type",
+                    ContainingNamespace: { Name: "" or "System" }
+                })
+            {
+                Notes.Add($"reference equality: `{Trunc(bin.ToString())}`");
+                return new RawExpr("todo!(\"reference equality\")") { Type = PrimType.Bool };
+            }
+        }
+
         // `x is T` / `x as T` that none of the downcast paths above could model. Rust has no such
         // operator, and the generic binary rendering below would emit the C# keyword verbatim
         // (`quote_block is alert_block`), which does not even PARSE. Gap-note it instead.
@@ -1083,13 +1383,17 @@ internal sealed partial class Translate
         {
             var lf = IsFloating(TypeOf(bin.Left));
             var rf = IsFloating(TypeOf(bin.Right));
-            if (lf && !rf)
+            var promotedFloat = lf || rf
+                ? left.Type is PrimType { Name: "f64" } || right.Type is PrimType { Name: "f64" }
+                    ? PrimType.F64
+                    : new PrimType("f32")
+                : null;
+            if (promotedFloat is not null)
             {
-                right = new CastExpr(right, PrimType.F64) { Type = PrimType.F64 };
-            }
-            else if (rf && !lf)
-            {
-                left = new CastExpr(left, PrimType.F64) { Type = PrimType.F64 };
+                if (left.Type is not PrimType leftPrim || leftPrim.Name != promotedFloat.Name)
+                    left = new CastExpr(left, promotedFloat) { Type = promotedFloat };
+                if (right.Type is not PrimType rightPrim || rightPrim.Name != promotedFloat.Name)
+                    right = new CastExpr(right, promotedFloat) { Type = promotedFloat };
             }
             else
             {
@@ -1128,13 +1432,44 @@ internal sealed partial class Translate
         // C# `string + string` concatenation. Rust `String + String` is E0308 (the `Add` rhs must be
         // `&str`); borrow the rhs so it becomes `String + &str` via `&String` deref-coercion. String
         // literals already lower to owned `"...".to_string()`, so the lhs is always an owned `String`.
-        if (op == "+" && t is StringType && right.Type is StringType)
+        if (op == "+" && t is StringType && right is not UnaryExpr { Op: "&" or "&mut " })
             right = new UnaryExpr("&", right) { Type = right.Type };
 
         // Preserve unchecked arithmetic for standalone executables built with rustc's debug defaults.
-        if (Standalone && t is PrimType { Name: "i32" } &&
-            _model.GetTypeInfo(bin).Type?.SpecialType == SpecialType.System_Int32)
+        if (op is "<<" or ">>" && t is PrimType { Name: "i32" or "i64" or "u32" or "u64" } shiftType)
         {
+            var u32 = new PrimType("u32");
+            var count = new CastExpr(right, u32) { Type = u32 };
+            var borrowed = new CallExpr($"std::borrow::Borrow::<{shiftType.Name}>::borrow",
+                [new UnaryExpr("&", left) { Type = left.Type }]) { Type = shiftType };
+            return new MethodCallExpr(borrowed, $"wrapping_{(op == "<<" ? "shl" : "shr")}", [count], null)
+                { Type = t };
+        }
+
+        if (t is PrimType integerType
+            && IsIntName(integerType.Name)
+            && _model.GetTypeInfo(bin).Type?.SpecialType is
+                SpecialType.System_SByte or SpecialType.System_Byte
+                or SpecialType.System_Int16 or SpecialType.System_UInt16
+                or SpecialType.System_Int32 or SpecialType.System_UInt32
+                or SpecialType.System_Int64 or SpecialType.System_UInt64)
+        {
+            if (op == "/")
+            {
+                var divideReceiver = new CallExpr(
+                    $"std::borrow::Borrow::<{integerType.Name}>::borrow",
+                    [new UnaryExpr("&", left) { Type = left.Type }]) { Type = integerType };
+                var divided = new MethodCallExpr(
+                    divideReceiver, "checked_div", [right], null)
+                    { Type = new OptionType(integerType) };
+                return new MethodCallExpr(
+                    divided,
+                    "expect",
+                    [new RawExpr("\"integer division overflow or divide by zero\"")
+                        { Type = new StringType() }],
+                    null) { Type = t };
+            }
+
             var wrapping = op switch
             {
                 "+" => "wrapping_add",
@@ -1144,7 +1479,27 @@ internal sealed partial class Translate
                 _ => null
             };
             if (wrapping != null)
-                return new CallExpr($"i32::{wrapping}", [left, right]) { Type = t };
+            {
+                if (ArithmeticChecked() && op is "+" or "-" or "*")
+                {
+                    var checkedReceiver = new CallExpr(
+                        $"std::borrow::Borrow::<{integerType.Name}>::borrow",
+                        [new UnaryExpr("&", left) { Type = left.Type }]) { Type = integerType };
+                    var checkedCall = new MethodCallExpr(
+                        checkedReceiver,
+                        $"checked_{wrapping["wrapping_".Length..]}",
+                        [right], null) { Type = new OptionType(integerType) };
+                    return new MethodCallExpr(
+                        checkedCall,
+                        "expect",
+                        [new RawExpr("\"OverflowException\"") { Type = new StringType() }],
+                        null) { Type = t };
+                }
+
+                var borrowed = new CallExpr($"std::borrow::Borrow::<{integerType.Name}>::borrow",
+                    [new UnaryExpr("&", left) { Type = left.Type }]) { Type = integerType };
+                return new MethodCallExpr(borrowed, wrapping, [right], null) { Type = t };
+            }
         }
         return new BinaryExpr(op, left, right) { Type = t };
     }
@@ -1246,6 +1601,12 @@ internal sealed partial class Translate
     {
         result = null;
         if (recv.Type is not (VecType or ArrayType or SliceType or StringType)) return false;
+        if (recv.Type is StringType)
+        {
+            Notes.Add($"string range: `{Trunc(range.ToString())}`");
+            result = new RawExpr("todo!(\"UTF-16 string range\")") { Type = t };
+            return true;
+        }
 
         var hasFromEnd = range.LeftOperand is PrefixUnaryExpressionSyntax { OperatorToken.Text: "^" }
                          || range.RightOperand is PrefixUnaryExpressionSyntax { OperatorToken.Text: "^" };

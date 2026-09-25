@@ -60,6 +60,24 @@ internal static class FallibilityAnalysis
                         && fallible.Add(member))
                         changed = true;
             }
+
+            foreach (var fn in allFns)
+            {
+                if (fn.Symbol is not IMethodSymbol { ContainingType: { } implementationOwner } implementation
+                    || fallible.Contains(implementation))
+                    continue;
+
+                foreach (var iface in implementationOwner.AllInterfaces)
+                foreach (var member in iface.GetMembers().OfType<IMethodSymbol>())
+                    if (fallible.Contains(member)
+                        && SymbolEqualityComparer.Default.Equals(
+                            implementationOwner.FindImplementationForInterfaceMember(member),
+                            implementation))
+                    {
+                        fallible.Add(implementation);
+                        changed = true;
+                    }
+            }
         }
 
         foreach (var fn in allFns)
@@ -85,6 +103,7 @@ internal static class FallibilityAnalysis
             WhileStmt w => w.Body.Any(StmtThrows),
             ForRangeStmt f => f.Body.Any(StmtThrows),
             ForEachStmt fe => fe.Body.Any(StmtThrows),
+            MatchStmt ms => ms.Arms.Any(arm => arm.Body.Any(StmtThrows)),
             BlockStmt b => b.Stmts.Any(StmtThrows),
             // A try body's throws are caught by a general `catch` (absorbed); with typed-only catches an
             // uncaught type may still propagate. Catch handlers and `finally` always contribute.
@@ -115,6 +134,8 @@ internal static class FallibilityAnalysis
             WhileStmt w => ExprCalls(w.Cond, f) || w.Body.Any(x => StmtCalls(x, f)),
             ForRangeStmt fr => ExprCalls(fr.Start, f) || ExprCalls(fr.End, f) || fr.Body.Any(x => StmtCalls(x, f)),
             ForEachStmt fe => ExprCalls(fe.Iter, f) || fe.Body.Any(x => StmtCalls(x, f)),
+            MatchStmt ms => ExprCalls(ms.Scrutinee, f) ||
+                            ms.Arms.Any(arm => arm.Body.Any(x => StmtCalls(x, f))),
             BlockStmt b => b.Stmts.Any(x => StmtCalls(x, f)),
             // A try body's fallible calls are caught by a general `catch` (absorbed); typed-only catches
             // may let an uncaught error propagate. Catch handlers and `finally` always contribute.
@@ -126,7 +147,7 @@ internal static class FallibilityAnalysis
         };
     }
 
-    private static bool ExprCalls(IrExpr e, HashSet<ISymbol> f)
+    internal static bool ExprCalls(IrExpr e, HashSet<ISymbol> f)
     {
         return e switch
         {
@@ -146,6 +167,17 @@ internal static class FallibilityAnalysis
             TupleExpr tp => tp.Items.Any(i => ExprCalls(i, f)),
             ArrayInitExpr ai => ai.Elems.Any(x => ExprCalls(x, f)),
             ArrayRepeatExpr ar => ExprCalls(ar.Value, f) || ExprCalls(ar.Count, f),
+            MatchExpr me => ExprCalls(me.Scrutinee, f) ||
+                            me.Arms.Any(arm => (arm.Guard is not null && ExprCalls(arm.Guard, f)) || ExprCalls(arm.Body, f)),
+            BlockExpr be => be.Stmts.Any(x => StmtCalls(x, f)) || ExprCalls(be.Result, f),
+            LetExpr le => ExprCalls(le.Init, f) || ExprCalls(le.Body, f),
+            RangeExpr re => ExprCalls(re.Start, f) || ExprCalls(re.End, f),
+            SliceExpr se => ExprCalls(se.Recv, f) ||
+                            (se.Start is not null && ExprCalls(se.Start, f)) ||
+                            (se.End is not null && ExprCalls(se.End, f)),
+            SliceFromToExpr sf => ExprCalls(sf.Recv, f) || ExprCalls(sf.Start, f) || ExprCalls(sf.End, f),
+            SliceRangeExpr sr => ExprCalls(sr.Recv, f) || ExprCalls(sr.End, f),
+            ClosureExpr closure => ExprCalls(closure.Body, f),
             IntrinsicExpr ic => ic.Args.Any(a => ExprCalls(a, f)),
             // A fallible call inside a closure propagates to the closure's own Result, not to
             // the enclosing method, so it does NOT make the enclosing method fallible.

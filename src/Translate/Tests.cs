@@ -48,12 +48,16 @@ internal sealed partial class Translate
                 case "That" when a.Count >= 2:
                     result = LowerThatConstraint(LowerExpr(a[0].Expression), a[1].Expression);
                     return result is not null;
-                case "AreEqual" when a.Count >= 2:
+                case "AreEqual" when a.Count == 2 || (a.Count == 3 && IsStringArg(a[2].Expression)):
                     result = Eq(LowerExpr(a[1].Expression), LowerExpr(a[0].Expression));
                     return true;
-                case "AreNotEqual" when a.Count >= 2:
+                case "AreEqual" when a.Count >= 3:
+                    return false;
+                case "AreNotEqual" when a.Count == 2 || (a.Count == 3 && IsStringArg(a[2].Expression)):
                     result = Ne(LowerExpr(a[1].Expression), LowerExpr(a[0].Expression));
                     return true;
+                case "AreNotEqual" when a.Count >= 3:
+                    return false;
                 case "IsTrue" or "True" when a.Count >= 1:
                     result = True(LowerExpr(a[0].Expression));
                     return true;
@@ -167,6 +171,21 @@ internal sealed partial class Translate
         return m.AttributeLists.SelectMany(al => al.Attributes).Any(at => TestAttrNames.Contains(AttrShortName(at)));
     }
 
+    public static bool IsIgnoredTest(MethodDeclarationSyntax method) =>
+        method.AttributeLists.SelectMany(list => list.Attributes)
+            .Any(attribute => AttrShortName(attribute) is "Ignore" or "Ignored" or "Explicit")
+        || method.Ancestors().OfType<TypeDeclarationSyntax>()
+            .Any(type => type.AttributeLists.SelectMany(list => list.Attributes)
+                .Any(attribute => AttrShortName(attribute) is "Ignore" or "Ignored" or "Explicit"));
+
+    public static bool IsFixtureLifecycleMethod(MethodDeclarationSyntax method) =>
+        method.AttributeLists.SelectMany(list => list.Attributes)
+            .Any(attribute => AttrShortName(attribute)
+                is "SetUp" or "OneTimeSetUp" or "TearDown" or "OneTimeTearDown");
+
+    private bool IsStringArg(ExpressionSyntax expression) =>
+        _model.GetTypeInfo(expression).Type?.SpecialType == SpecialType.System_String;
+
     private static string AttrShortName(AttributeSyntax at)
     {
         var n = at.Name is QualifiedNameSyntax q ? q.Right.Identifier.Text : at.Name.ToString();
@@ -273,7 +292,7 @@ internal sealed partial class Translate
 
         // NUnit fixture: emit the class's field initializers + [SetUp] body as `let mut` locals so
         // the ported test (a free fn) has the instance state it references.
-        if (_fixtureFields.Count != 0) EmitFixturePrelude(body);
+        if (_fixtureFields.Count != 0 || _fixtureSetup.Count != 0) EmitFixturePrelude(body);
 
         if (isThrows)
         {
@@ -364,17 +383,24 @@ internal sealed partial class Translate
                 }
         }
 
-        var setup = cls.Members.OfType<MethodDeclarationSyntax>()
-            .FirstOrDefault(mm => mm.AttributeLists.SelectMany(a => a.Attributes)
-                .Any(at => AttrShortName(at) is "SetUp" or "OneTimeSetUp"));
-        if (setup?.Body is not null)
+        var setups = cls.Members.OfType<MethodDeclarationSyntax>()
+            .Where(method => method.AttributeLists.SelectMany(list => list.Attributes)
+                .Any(attribute => AttrShortName(attribute) is "SetUp" or "OneTimeSetUp"))
+            .ToList();
+        foreach (var setup in setups.Where(method => method.Body is not null))
         {
-            _fixtureSetup = setup.Body.Statements.ToList();
-            foreach (var st in _fixtureSetup)
+            var statements = setup.Body!.Statements.ToList();
+            _fixtureSetup.AddRange(statements);
+            foreach (var st in statements)
                 if (st is ExpressionStatementSyntax { Expression: AssignmentExpressionSyntax asn }
                     && FixtureAssignTarget(asn.Left) is string fld)
                     _fixtureFields.Add(fld);
         }
+
+        if (cls.Members.OfType<MethodDeclarationSyntax>().Any(method =>
+                method.AttributeLists.SelectMany(list => list.Attributes)
+                    .Any(attribute => AttrShortName(attribute) is "TearDown" or "OneTimeTearDown")))
+            Notes.Add("test: fixture teardown is not ported");
     }
 
     // The snake field name an assignment targets, if its LHS is a non-static instance field.
