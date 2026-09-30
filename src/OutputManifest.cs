@@ -30,13 +30,9 @@ internal static class OutputManifest
             .Where(path => path is not null)
             .Select(path => path!)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var legacyPaths = Directory.Exists(outputRoot)
-            ? Directory.EnumerateFiles(outputRoot, "*", SearchOption.AllDirectories)
-                .Where(LooksLikeLegacyGenerated)
-                .Select(Path.GetFullPath)
-            : Enumerable.Empty<string>();
-        foreach (var legacy in legacyPaths)
-            previousPaths.Add(legacy);
+        if (!File.Exists(Path.Combine(outputRoot, FileName)))
+            foreach (var legacy in LegacyOutput(outputRoot))
+                previousPaths.Add(legacy);
 
         var collisions = generated
             .Select(relative => (Relative: relative, Path: Path.Combine(outputRoot, relative)))
@@ -158,8 +154,43 @@ internal static class OutputManifest
         return path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ? path : null;
     }
 
+    // Output written before manifests existed. Only this folder's own files and, for a generated crate,
+    // its `src` tree are considered: any other subfolder may hold a different conversion or user files.
+    private static List<string> LegacyOutput(string outputRoot)
+    {
+        if (!Directory.Exists(outputRoot)) return new List<string>();
+
+        var legacy = Directory.EnumerateFiles(outputRoot).Where(LooksLikeLegacyGenerated).ToList();
+        var source = Path.Combine(outputRoot, "src");
+        if (legacy.Any(path => Path.GetFileName(path).Equals("Cargo.toml", StringComparison.OrdinalIgnoreCase))
+            && Directory.Exists(source))
+            legacy.AddRange(Directory.EnumerateFiles(source, "*.rs", SearchOption.AllDirectories)
+                .Where(LooksLikeLegacyGenerated));
+        return legacy.Select(Path.GetFullPath).ToList();
+    }
+
+    // A file that cannot be read is treated as the user's: it is never adopted, so never replaced.
     private static bool LooksLikeLegacyGenerated(string path)
     {
+        try
+        {
+            return HasGeneratedMarker(path);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static bool HasGeneratedMarker(string path)
+    {
+        var name = Path.GetFileName(path);
+        if (!path.EndsWith(".rs", StringComparison.OrdinalIgnoreCase)
+            && !name.Equals("Cargo.toml", StringComparison.OrdinalIgnoreCase)
+            && !name.Equals("report.md", StringComparison.OrdinalIgnoreCase)
+            && !name.Equals("report.json", StringComparison.OrdinalIgnoreCase))
+            return false;
+
         if (path.EndsWith(".rs", StringComparison.OrdinalIgnoreCase))
         {
             using var reader = File.OpenText(path);
@@ -168,7 +199,6 @@ internal static class OutputManifest
                    || first.StartsWith("// Generated from C# by the transpiler.", StringComparison.Ordinal);
         }
 
-        var name = Path.GetFileName(path);
         var text = File.ReadAllText(path);
         text = text.Replace("\r\n", "\n", StringComparison.Ordinal);
         return name.Equals("Cargo.toml", StringComparison.OrdinalIgnoreCase)

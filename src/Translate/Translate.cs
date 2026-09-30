@@ -134,6 +134,9 @@ internal sealed partial class Translate
     public bool Standalone { get; init; }
     public List<string> Notes { get; } = new();
 
+    /// <summary>Constructs that convert but may behave differently at run time.</summary>
+    public List<string> Warnings { get; } = new();
+
     /// <summary>Type names captured into a thread/Task boundary (Phase 4 fact).</summary>
     public HashSet<string> ThreadEscapingTypeNames { get; } = new();
 
@@ -707,6 +710,12 @@ internal sealed partial class Translate
             var pt = DeclaredReturnType(psym, LowerType(psym?.Type));
             var snake = Naming.ToSnake(prop.Identifier.Text);
 
+            if (prop.DescendantNodes().OfType<FieldExpressionSyntax>().Any())
+            {
+                Notes.Add($"property: `{Trunc(prop.ToString())}` uses the C# 14 `field` keyword");
+                continue;
+            }
+
             // A STATIC computed property (`static string Msg => ..`, common in generated resource
             // classes) has no receiver. Emitting it as a `&self` getter left every `Type.Msg` read with
             // no reachable target, so the call site snake-cased the type into a phantom value (E0425).
@@ -779,20 +788,25 @@ internal sealed partial class Translate
             {
                 // A statement-body computed property `T Name { get { .. } [set { .. }] }` over a separate
                 // backing field -> a `name(&self) -> T` getter method and (if a set block is present) a
-                // `set_name(&mut self, value: T)` setter method. (Expression-bodied `=> expr` getters,
+                // `set_name(&mut self, value: T)` setter method. (Expression-bodied properties,
                 // yield getters, and auto-properties are all handled above; without this branch a
                 // block-bodied property was silently dropped and every `x.Name` read/write dangled.)
-                var getAcc = accessors.Accessors.FirstOrDefault(a => a.Keyword.IsKind(SyntaxKind.GetKeyword));
                 var setAcc = accessors.Accessors.FirstOrDefault(a => a.Keyword.IsKind(SyntaxKind.SetKeyword));
 
-                if (getAcc?.Body is { } getBody)
+                if (LowerPropertyGetterBody(prop) is { } getBody)
                     st.Methods.Add(new IrFunction(snake, new List<IrParam>(), pt,
-                            CoerceReturns(LowerBlock(getBody), pt))
+                            CoerceReturns(getBody, pt))
                         { Self = SelfKind.Ref, IsPublic = true, Symbol = psym?.GetMethod });
 
-                if (setAcc?.Body is { } setBody)
+                var setBody = setAcc switch
+                {
+                    { Body: { } block } => LowerBlock(block),
+                    { ExpressionBody: { } arrow } => [LowerExprStatement(arrow.Expression)],
+                    _ => null
+                };
+                if (setBody is not null)
                     st.Methods.Add(new IrFunction(Naming.WithPrefix("set_", snake),
-                            new List<IrParam> { new("value", pt) }, UnitType.Instance, LowerBlock(setBody))
+                            new List<IrParam> { new("value", pt) }, UnitType.Instance, setBody)
                         { Self = SelfKind.RefMut, IsPublic = true, Symbol = psym?.SetMethod });
             }
         }

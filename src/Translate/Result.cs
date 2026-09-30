@@ -53,7 +53,12 @@ internal static class ResultLowering
                     m.Functions[i] = LowerFn(m.Functions[i], fallible, variants);
         }
 
-        if (variants.Count > 0) variants.Add("Other"); // fallback variant for rethrow / non-typed throws
+        // Fallback variant for rethrow / non-typed throws. A `try` with only a `finally` creates no variant
+        // but still renders a `Result`-returning closure, so it needs the error type too.
+        if (variants.Count > 0
+            || modules.SelectMany(m => m.Structs.SelectMany(st => st.Methods).Concat(m.Functions))
+                .Any(fn => ContainsTryCatch(fn.Body)))
+            variants.Add("Other");
 
         return variants;
     }
@@ -70,6 +75,7 @@ internal static class ResultLowering
         ForRangeStmt fr => fr.Body.Any(StmtHasTryCatch),
         ForEachStmt fe => fe.Body.Any(StmtHasTryCatch),
         BlockStmt b => b.Stmts.Any(StmtHasTryCatch),
+        MatchStmt m => m.Arms.Any(arm => arm.Body.Any(StmtHasTryCatch)),
         _ => false
     };
 

@@ -751,6 +751,131 @@ class ToolingRegressionTests(unittest.TestCase):
         ).lower()
         self.assertIn("generated name collision", notes)
 
+    def convert_one(self, text):
+        result = self.translate(self.write("Input.cs", text))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        unit, = self.report()["files"]
+        return unit
+
+    def convert_statements(self, statements):
+        return self.convert_one("""
+            using System; using System.Collections.Generic;
+            class Item { public int Value; }
+            static class Program
+            {
+                static int Check(int x) { if (x < 0) throw new ArgumentException("x"); return x; }
+                static void Change(Item item) { item.Value = 7; }
+                static void Run(List<Item> items, int[] a, int[] b, int n)
+                {
+                    %s
+                }
+            }
+        """ % statements)
+
+    def test_conversions_in_subfolders_are_preserved(self):
+        source = self.write("Numbers.cs", "public static class Numbers { }")
+        for out in ("out/nested", "out", "out"):
+            result = self.translate(source, out=out)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((self.directory / "out/nested/numbers.rs").is_file(), out)
+
+    def test_mixed_language_versions_and_custom_usings(self):
+        for name, version, body in (
+            ("Old", "10.0", "public class Old { public List<int> Values = new(); }"),
+            ("New", "13.0", 'public class New { public StringBuilder Text = new(); '
+                            'public int[] Items = [1, 2]; }'),
+        ):
+            self.write(
+                f"{name}/{name}.csproj",
+                '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>'
+                '<TargetFramework>net10.0</TargetFramework>'
+                f'<LangVersion>{version}</LangVersion><ImplicitUsings>enable</ImplicitUsings>'
+                '</PropertyGroup><ItemGroup><Using Include="System.Text" /></ItemGroup></Project>',
+            )
+            self.write(f"{name}/{name}.cs", body)
+        result = self.translate(self.directory / "Old", self.directory / "New")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.report()["summary"]["compileErrors"], 0, result.stderr)
+
+    def test_comma_separated_defines_are_split(self):
+        self.write(
+            "Defines/Defines.csproj",
+            '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>'
+            '<TargetFramework>net10.0</TargetFramework>'
+            '<DefineConstants>FIRST,SECOND</DefineConstants></PropertyGroup></Project>',
+        )
+        self.write("Defines/Value.cs", """
+            #if !FIRST || !SECOND
+            #error missing define
+            #endif
+            public class Value { }
+        """)
+        result = self.translate(self.directory / "Defines")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.report()["summary"]["compileErrors"], 0, result.stderr)
+
+    def test_unconverted_project_reference_is_explained(self):
+        properties = '<PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>'
+        self.write("Lib/Lib.csproj", f'<Project Sdk="Microsoft.NET.Sdk">{properties}</Project>')
+        self.write("Lib/Shared.cs", "public class Shared { }")
+        self.write(
+            "App/App.csproj",
+            f'<Project Sdk="Microsoft.NET.Sdk">{properties}<ItemGroup>'
+            '<ProjectReference Include="../Lib/Lib.csproj" /></ItemGroup></Project>',
+        )
+        self.write("App/User.cs", "public class User { public Shared Item; }")
+        result = self.translate(self.directory / "App")
+        self.assertIn("Lib.csproj", result.stderr)
+        self.assertIn("Convert them together", result.stderr)
+        both = self.translate(self.directory / "App", self.directory / "Lib", out="both")
+        self.assertNotIn("Convert them together", both.stderr)
+        self.assertEqual(self.report("both")["summary"]["compileErrors"], 0, both.stderr)
+
+    def test_catch_that_cannot_run_is_a_gap(self):
+        unit = self.convert_statements(
+            "while (true) { try { Check(n); break; } catch (ArgumentException) { n = 0; } }")
+        self.assertIn("catch blocks are never run", str(unit["notes"]))
+
+    def test_catch_of_runtime_fault_is_a_warning(self):
+        unit = self.convert_statements(
+            "try { n = 10 / n; } catch (DivideByZeroException) { n = 0; }")
+        self.assertEqual(unit["notes"], [])
+        self.assertIn("Rust panics", str(unit["warnings"]))
+
+    def test_changing_a_shared_object_is_a_warning(self):
+        for statements in (
+            "var item = items[0]; item.Value = 9; Console.WriteLine(items[0].Value);",
+            "var c = a; c[0] = 1; Console.WriteLine(a[0]);",
+            "var item = new Item(); items.Add(item); item.Value = 3;",
+        ):
+            with self.subTest(statements):
+                self.assertIn("separate copies", str(self.convert_statements(statements)["warnings"]))
+
+    def test_unshared_changes_are_not_warned_about(self):
+        for statements in (
+            "var item = new Item(); Change(item); Console.WriteLine(item.Value);",
+            "var item = items[0]; item.Value = 9; items[0] = item;",
+            "var item = items[0]; Console.WriteLine(item.Value);",
+            "var c = new[] { 1 }; var d = new[] { 2 }; var t = c; c = d; d = t; c[0] = 9;",
+        ):
+            with self.subTest(statements):
+                self.assertEqual(self.convert_statements(statements)["warnings"], [])
+
+    def test_csharp_14_members_are_gaps(self):
+        unit = self.convert_one("""
+            public class Named { public string Name { get => field; set => field = value; } }
+            public static class Extensions { extension(int n) { public int Twice() => n * 2; } }
+        """)
+        self.assertIn("`field` keyword", str(unit["notes"]))
+        self.assertIn("`extension(int n)` block", str(unit["notes"]))
+
+    def test_unsupported_csharp_14_syntax_is_explained(self):
+        source = self.write(
+            "Input.cs", "public class A { public int V; public void operator +=(int n) { V += n; } }")
+        result = self.translate(source)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("C# up to version 13", result.stderr)
+
     def test_ambiguous_projects_are_rejected(self):
         project = self.directory / "Ambiguous"
         self.write("Ambiguous/One.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />")

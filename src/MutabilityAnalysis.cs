@@ -134,8 +134,8 @@ internal static class MutabilityAnalysis
             case LocalRef l: mutated.Add(l.Name); break;
             case ParamRef p: mutated.Add(p.Name); break;
             case FieldAccess { Receiver: SelfRef }: selfMutated = true; break;
-            case FieldAccess { Receiver: LocalRef l }: mutated.Add(l.Name); break;
-            case FieldAccess { Receiver: ParamRef p }: mutated.Add(p.Name); break;
+            // A field write mutates whatever holds the object: `local.f`, `list[i].f`, `a.b.f`.
+            case FieldAccess fa: MarkTarget(fa.Receiver, mutated, ref selfMutated); break;
             // An index-assignment (`arr[i] = x`) mutates the underlying binding; recurse so
             // `local[i]`, `param[i]`, `self.field[i]`, and nested `m[i][j]` are all marked.
             case IndexAccess ix: MarkTarget(ix.Receiver, mutated, ref selfMutated); break;

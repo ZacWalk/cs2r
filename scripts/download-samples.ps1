@@ -6,6 +6,7 @@ foreach ($sample in (Get-Content "$PSScriptRoot/samples.json" -Raw | ConvertFrom
     $path = Join-Path $root $sample.name
     if (!(Test-Path -LiteralPath $path)) {
         git init -q $path
+        git -C $path config core.longpaths true
         git -C $path remote add origin "https://github.com/$($sample.repo).git"
         git -C $path fetch --depth=1 origin $sample.commit
         git -C $path checkout -q --detach $sample.commit

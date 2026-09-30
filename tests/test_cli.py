@@ -30,7 +30,7 @@ class TranslatorTests(unittest.TestCase):
         source.write_text(textwrap.dedent(text).lstrip(), encoding="utf-8")
         return source
 
-    def compile_rust(self, source, library=False):
+    def compile_rust(self, source, library=False, flags=()):
         translated = self.translate(source)
         self.assertEqual(translated.returncode, 0, translated.stderr)
         rust = self.directory / (source.stem.lower() + ".rs")
@@ -39,7 +39,7 @@ class TranslatorTests(unittest.TestCase):
             program = program.with_suffix(".rlib")
         built = run(
             "rustc", "--edition=2021", "--crate-type", "lib" if library else "bin",
-            "-D", "warnings", rust, "-o", program
+            "-D", "warnings", *flags, rust, "-o", program
         )
         self.assertEqual(built.returncode, 0, built.stderr)
         return program
@@ -105,6 +105,79 @@ class TranslatorTests(unittest.TestCase):
         result = run(self.compile_rust(source))
         self.assertEqual((result.returncode, result.stdout, result.stderr),
                          (reference.returncode, reference.stdout, reference.stderr))
+
+    def test_fallible_main_runs_catch_and_finally_then_fails(self):
+        source = self.source("""
+            using System;
+            static class Program
+            {
+                static int Check(int x)
+                {
+                    if (x < 0) throw new ArgumentException("negative");
+                    return x;
+                }
+                static int Main()
+                {
+                    try { Check(-1); }
+                    catch (ArgumentException) { Console.WriteLine("caught"); }
+                    finally { Console.WriteLine("finally"); }
+                    Check(-2);
+                    Console.WriteLine("not reached");
+                    return 0;
+                }
+            }
+        """)
+        result = run(self.compile_rust(source, flags=("-A", "unused_parens")))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "caught\nfinally\n")
+        self.assertIn("negative", result.stderr)
+
+    def test_expression_bodied_accessors(self):
+        source = self.source("""
+            using System;
+            class Counter
+            {
+                private int _value;
+                public int Value { get => _value; set => _value = value * 2; }
+            }
+            static class Program
+            {
+                static void Main()
+                {
+                    var counter = new Counter();
+                    counter.Value = 3;
+                    Console.WriteLine(counter.Value);
+                }
+            }
+        """)
+        result = run(self.compile_rust(source))
+        self.assertEqual(result.stdout, "6\n")
+
+    def test_nested_field_writes_make_their_root_mutable(self):
+        source = self.source("""
+            using System;
+            using System.Collections.Generic;
+            class Item { public int Value; }
+            class Box { public Item Inner = new Item(); }
+            static class Program
+            {
+                static void Change(List<Item> items) { items[0].Value += 1; }
+                static void Main()
+                {
+                    var items = new List<Item> { new Item() };
+                    items[0].Value = 9;
+                    Change(items);
+                    var box = new Box();
+                    box.Inner.Value = 4;
+                    var item = items[0];
+                    item.Value += box.Inner.Value;
+                    items[0] = item;
+                    Console.WriteLine(items[0].Value);
+                }
+            }
+        """)
+        result = run(self.compile_rust(source, flags=("--cap-lints", "allow")))
+        self.assertEqual(result.stdout, "14\n")
 
     def test_library_without_main(self):
         source = self.source("public static class Numbers { public static int Twice(int x) => x * 2; }")
@@ -208,6 +281,11 @@ class TranslatorTests(unittest.TestCase):
                 self.assertFalse((self.directory / "input.rs").exists())
                 self.assertRegex(result.stderr, r"Input\.cs\(\d+,\d+\)")
                 self.assertIn(diagnostic, result.stderr)
+
+    def test_unknown_option_is_rejected(self):
+        result = run("dotnet", CLI, self.source("class A { }"), "--nope", cwd=self.directory)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unknown option '--nope'", result.stderr)
 
     def test_cli_usage_and_missing_file(self):
         self.assertEqual(run("dotnet", CLI, "--help").returncode, 0)

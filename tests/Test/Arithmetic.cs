@@ -49,4 +49,23 @@ public static class Arithmetic
 
         return total;
     }
+
+    public static int UnsignedShift(int value, int count) => value >>> count;
+
+    public static int UnsignedShiftAssign(sbyte value, int count)
+    {
+        value >>>= count;
+        return value;
+    }
+
+    // The index is evaluated before the right-hand side.
+    public static string IndexOrder()
+    {
+        var values = new int[3];
+        var i = 0;
+        values[i++] = i;
+        values[i] = i++;
+        values[i] += ++i;
+        return $"{values[0]} {values[1]} {values[2]} {i}";
+    }
 }

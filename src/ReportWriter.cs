@@ -7,7 +7,7 @@ namespace cs2r.Pipeline;
 internal static class ReportWriter
 {
     public static string Build(List<ConvUnit> sources, List<ConvUnit> tests, int portedTests, int skippedTests,
-        bool singleFile, string outputDir, int compileErrors = 0)
+        bool singleFile, int compileErrors, IReadOnlyList<string> inputWarnings)
     {
         var sb = new StringBuilder();
         var converted = sources.Count(s => s.Notes.Count == 0 && !s.Threw);
@@ -22,19 +22,35 @@ internal static class ReportWriter
         sb.AppendLine($"| Source files | {sources.Count} |");
         sb.AppendLine($"| Fully converted | {converted} |");
         sb.AppendLine($"| Converted with gaps | {withGaps} |");
+        var warnings = sources.Sum(s => s.Warnings.Count);
+        if (warnings > 0)
+            sb.AppendLine($"| Behaviour warnings | {warnings} |");
         if (compileErrors > 0)
             sb.AppendLine($"| C# compile errors | {compileErrors} |");
         if (portedTests > 0 || skippedTests > 0)
             sb.AppendLine($"| Tests converted | {portedTests}{(skippedTests > 0 ? $" ({skippedTests} skipped)" : "")} |");
         sb.AppendLine();
 
+        foreach (var warning in inputWarnings)
+        {
+            sb.AppendLine($"> **Warning:** {warning}");
+            sb.AppendLine();
+        }
+
+        if (compileErrors > 0)
+        {
+            sb.AppendLine("The C# did not compile cleanly, so types may be missing and the output is best effort. " +
+                          "Fix the errors printed by the converter first.");
+            sb.AppendLine();
+        }
+
         if (withGaps == 0)
-            sb.AppendLine("Every source file converted with no unmapped constructs. \u2705");
+            sb.AppendLine("No unmapped constructs were found. This does not prove that the Rust compiles or " +
+                          "behaves the same: build it and run its tests.");
         else
             sb.AppendLine(
-                "Files with gaps are still emitted, but every unmapped construct is left as a Rust " +
-                "`todo!()` marker (it will `panic!` if reached and may stop the crate compiling). Each is " +
-                "listed below so nothing is silently mistranslated.");
+                "Files with gaps are still emitted. Most unmapped constructs become a Rust `todo!()` " +
+                "marker, which panics if reached and may stop the output compiling.");
         sb.AppendLine();
 
         // ---- Ranked unmapped constructs ----
@@ -72,6 +88,23 @@ internal static class ReportWriter
             sb.AppendLine();
         }
 
+        var warned = sources.Where(s => s.Warnings.Count > 0).ToList();
+        if (warned.Count > 0)
+        {
+            sb.AppendLine("## Behaviour warnings");
+            sb.AppendLine();
+            sb.AppendLine("These places converted, but may behave differently from the C#. Check each one.");
+            sb.AppendLine();
+            foreach (var s in warned)
+            {
+                sb.AppendLine($"- **{Path.GetFileName(s.Tree.FilePath)}**");
+                foreach (var warning in s.Warnings)
+                    sb.AppendLine($"  - {warning}");
+            }
+
+            sb.AppendLine();
+        }
+
         // ---- How to use the output ----
         sb.AppendLine("## Running the output");
         sb.AppendLine();
@@ -94,7 +127,8 @@ internal static class ReportWriter
     }
 
     public static string BuildJson(List<ConvUnit> sources, List<ConvUnit> tests, int portedTests,
-        int skippedTests, bool singleFile, bool analysisFailed, int compileErrors = 0)
+        int skippedTests, bool singleFile, bool analysisFailed, int compileErrors,
+        IReadOnlyList<string> inputWarnings)
     {
         static object FileEntry(ConvUnit unit) => new
         {
@@ -105,6 +139,7 @@ internal static class ReportWriter
             rendered = !unit.Notes.Any(n => n.StartsWith("file: could not render", StringComparison.Ordinal)),
             gapCount = unit.Notes.Count,
             notes = unit.Notes,
+            warnings = unit.Warnings,
             testCount = unit.TestCount
         };
 
@@ -125,8 +160,10 @@ internal static class ReportWriter
                 testsSkipped = skippedTests,
                 compileErrors,
                 analysisFailed,
-                internalFailures
+                internalFailures,
+                behaviourWarnings = sources.Sum(s => s.Warnings.Count)
             },
+            inputWarnings,
             files
         };
 

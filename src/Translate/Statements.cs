@@ -434,7 +434,8 @@ internal sealed partial class Translate
                     return new ExprStmt(new MethodCallExpr(LowerExpr(streamMa.Expression),
                         $"set_{streamMethod}", new List<IrExpr> { LowerExpr(asn.Right) }, null));
 
-                var target = LowerExpr(asn.Left);
+                var prefix = new List<IrStmt>();
+                var target = OrderIndexBeforeValue(asn.Left, LowerExpr(asn.Left), asn.Right, prefix);
                 var value = LowerExpr(asn.Right);
                 if (asn.OperatorToken.Text == "=")
                 {
@@ -475,11 +476,19 @@ internal sealed partial class Translate
                          && value.Type is PrimType rp && IsIntName(rp.Name) && lp.Name != rp.Name)
                     value = new CastExpr(value, target.Type) { Type = target.Type };
 
-                if (asn.OperatorToken.Text is "+=" or "-=" or "*=" or "/=" or "%=" or "<<=" or ">>="
-                    && TryLowerWrappingUpdate(target, asn.OperatorToken.Text[..^1], value) is { } update)
-                    return update;
+                IrStmt? update = null;
+                if (asn.OperatorToken.Text is "+=" or "-=" or "*=" or "/=" or "%=" or "<<=" or ">>=" or ">>>=")
+                    update = TryLowerWrappingUpdate(target, asn.OperatorToken.Text[..^1], value);
+                if (update is null && asn.OperatorToken.Text == ">>>=")
+                {
+                    Notes.Add($"unsigned shift: `{Trunc(asn.ToString())}`");
+                    return new RawStmt("todo!(\"unsigned shift\");");
+                }
 
-                return new AssignStmt(target, asn.OperatorToken.Text, value);
+                update ??= new AssignStmt(target, asn.OperatorToken.Text, value);
+                if (prefix.Count == 0) return update;
+                prefix.Add(update);
+                return new BlockStmt(prefix);
             }
 
             // `dict.TryGetValue(k, out var v);` (bool discarded) -> `let v = dict.get(&k).copied().unwrap_or_default();`.
@@ -743,22 +752,26 @@ internal sealed partial class Translate
         // as its own statement, then the chain's value is the (re-read) new value of its target.
         if (cur is AssignmentExpressionSyntax { OperatorToken.Text: not "=" } compound)
         {
-            var compStmts = new List<IrStmt>
-            {
-                new AssignStmt(LowerExpr(compound.Left), compound.OperatorToken.Text, LowerExpr(compound.Right))
-            };
-            var readBack = LowerExpr(compound.Left);
-            foreach (var t in targets)
-            {
-                var lhs2 = LowerExpr(t);
+            var compStmts = new List<IrStmt>();
+            var lhsPlaces = targets
+                .Select(t => OrderIndexBeforeValue(t, LowerExpr(t), asn, compStmts)).ToList();
+            var readBack = ChangesVariables(compound.Left)
+                ? BindIndices(LowerExpr(compound.Left), compStmts)
+                : OrderIndexBeforeValue(compound.Left, LowerExpr(compound.Left), compound.Right, compStmts);
+            var operand = LowerExpr(compound.Right);
+            compStmts.Add(TryLowerWrappingUpdate(readBack, compound.OperatorToken.Text[..^1], operand)
+                          ?? new AssignStmt(readBack, compound.OperatorToken.Text, operand));
+            foreach (var lhs2 in lhsPlaces)
                 compStmts.Add(new AssignStmt(lhs2, "=", OptionCoerce(lhs2.Type, readBack)));
-            }
 
             return new BlockStmt(compStmts) { Transparent = true };
         }
 
-        var value = LowerExpr(cur);
         var stmts = new List<IrStmt>();
+        var ordered = targets.Any(ChangesVariables) || ChangesVariables(cur);
+        var places = targets
+            .Select(target => ordered ? BindIndices(LowerExpr(target), stmts) : LowerExpr(target)).ToList();
+        var value = LowerExpr(cur);
         var valueRef = value;
 
         // Bind a non-trivial final value to a temp so a side-effecting RHS runs exactly once.
@@ -769,11 +782,8 @@ internal sealed partial class Translate
             valueRef = new LocalRef(tmp) { Type = value.Type };
         }
 
-        foreach (var target in targets)
-        {
-            var lhs = LowerExpr(target);
+        foreach (var lhs in places)
             stmts.Add(new AssignStmt(lhs, "=", OptionCoerce(lhs.Type, valueRef)));
-        }
 
         return new BlockStmt(stmts) { Transparent = true };
     }
@@ -1203,7 +1213,16 @@ internal sealed partial class Translate
         var hasReturn = HasReturn(ts.Block);
         var alwaysReturns = BlockAlwaysReturns(ts.Block);
         if (HasEscapingLoopJump(ts.Block) || ContainsYield(ts.Block) || (hasReturn && !alwaysReturns))
+        {
+            if (ts.Catches.Count > 0)
+                Notes.Add($"try{At(ts)}: catch blocks are never run, because the try block can leave early " +
+                          "(`return` on some paths, `break`, `continue` or `yield`)");
+            else if (ts.Finally is not null && (hasReturn || HasEscapingLoopJump(ts.Block)))
+                Notes.Add($"try{At(ts)}: the finally block is skipped when the try block leaves early");
             return new BlockStmt(tryStmts.Concat(finallyStmts).ToList());
+        }
+
+        WarnAboutCatches(ts);
 
         var catches = new List<CatchClause>();
         foreach (var cc in ts.Catches)
@@ -1225,6 +1244,72 @@ internal sealed partial class Translate
         var valueType = alwaysReturns ? methodRet : UnitType.Instance;
 
         return new TryCatchStmt(tryStmts, catches, finallyStmts, alwaysReturns, valueType);
+    }
+
+    private static string At(SyntaxNode node) =>
+        $" at line {node.GetLocation().GetLineSpan().StartLinePosition.Line + 1}";
+
+    // Only exceptions raised by `throw` become a catchable `Result`. Faults raised by the runtime itself
+    // are Rust panics, and a typed catch matches its exact type rather than derived types.
+    private void WarnAboutCatches(TryStatementSyntax ts)
+    {
+        foreach (var filter in ts.Catches.Select(c => c.Filter).OfType<CatchFilterClauseSyntax>())
+            Notes.Add($"catch filter{At(filter)}: `{Trunc(filter.ToString())}` is ignored");
+
+        var fault = ts.Block.DescendantNodes(n => n is not AnonymousFunctionExpressionSyntax)
+            .FirstOrDefault(CanFault);
+        foreach (var clause in ts.Catches)
+        {
+            var type = clause.Declaration is null ? null : _model.GetTypeInfo(clause.Declaration.Type).Type;
+            if (type is not null && !IsGeneralCatchType(clause.Declaration!.Type)
+                && ThrownTypes().FirstOrDefault(thrown => DerivesFrom(thrown, type)) is { } derived)
+                Warnings.Add($"catch{At(clause)}: `{type.Name}` does not catch the derived `{derived.Name}`");
+
+            if (type is null || IsGeneralCatchType(clause.Declaration!.Type)
+                    ? fault is not null
+                    : type.Name is "ArithmeticException" or "DivideByZeroException" or "OverflowException"
+                          or "IndexOutOfRangeException" or "NullReferenceException" or "InvalidCastException"
+                          or "KeyNotFoundException"
+                      && !ThrownTypes().Any(thrown => SymbolEqualityComparer.Default.Equals(thrown, type)))
+                Warnings.Add($"catch{At(clause)}: errors raised by the runtime" +
+                             (fault is null ? "" : $" (such as from `{Trunc(fault.ToString())}`)") +
+                             " are Rust panics, so this catch does not handle them");
+        }
+    }
+
+    private bool CanFault(SyntaxNode node) => node switch
+    {
+        BinaryExpressionSyntax { RawKind: (int)SyntaxKind.DivideExpression or (int)SyntaxKind.ModuloExpression } b =>
+            _model.GetTypeInfo(b).Type?.SpecialType is >= SpecialType.System_SByte and <= SpecialType.System_UInt64
+            && !_model.GetConstantValue(b.Right).HasValue,
+        ElementAccessExpressionSyntax => true,
+        InvocationExpressionSyntax call => _model.GetSymbolInfo(call).Symbol is IMethodSymbol
+            { Name: "Parse", DeclaringSyntaxReferences.Length: 0 },
+        _ => false
+    };
+
+    private List<ITypeSymbol>? _thrownTypes;
+
+    private List<ITypeSymbol> ThrownTypes() =>
+        _thrownTypes ??= (_compilation?.SyntaxTrees ?? [])
+            .SelectMany(tree => tree.GetRoot().DescendantNodes()
+                .Select(node => node switch
+                {
+                    ThrowStatementSyntax { Expression: { } thrown } => thrown,
+                    ThrowExpressionSyntax { Expression: var thrown } => thrown,
+                    _ => null
+                })
+                .OfType<ExpressionSyntax>()
+                .Select(thrown => _compilation!.GetSemanticModel(tree).GetTypeInfo(thrown).Type))
+            .OfType<ITypeSymbol>()
+            .Distinct<ITypeSymbol>(SymbolEqualityComparer.Default)
+            .ToList();
+
+    private static bool DerivesFrom(ITypeSymbol type, ITypeSymbol ancestor)
+    {
+        for (var current = type.BaseType; current is not null; current = current.BaseType)
+            if (SymbolEqualityComparer.Default.Equals(current, ancestor)) return true;
+        return false;
     }
 
     // `catch` with no type / `catch (Exception)` / `catch (SystemException)` matches any error.

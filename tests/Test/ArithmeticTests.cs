@@ -87,4 +87,17 @@ public class ArithmeticTests
     [TestCase(9, 3, ExpectedResult = 3)]
     [TestCase(1, 2, ExpectedResult = 0)]
     public int IntDivide_Cases(int a, int b) => Arithmetic.IntDivide(a, b);
+
+    [Test]
+    public void UnsignedShift()
+    {
+        Assert.AreEqual(15, Arithmetic.UnsignedShift(-16, 28));
+        Assert.AreEqual(-1, Arithmetic.UnsignedShiftAssign(-1, 1));
+    }
+
+    [Test]
+    public void IndexOrder()
+    {
+        Assert.AreEqual("1 1 3 3", Arithmetic.IndexOrder());
+    }
 }

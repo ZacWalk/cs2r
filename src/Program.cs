@@ -21,7 +21,7 @@ using System.Diagnostics;
 // generated crate is runnable with `cargo test`.
 // ---------------------------------------------------------------------------
 
-if (args.Length < 1 || args[0] is "-h" or "--help" or "/?")
+if (args.Length < 1 || args.Any(arg => arg is "-h" or "--help" or "/?"))
 {
     var help = args.Length == 0 ? Console.Error : Console.Out;
     help.WriteLine("Usage: cs2r <input> [output]");
@@ -31,7 +31,10 @@ if (args.Length < 1 || args[0] is "-h" or "--help" or "/?")
     help.WriteLine("  <input>   a .cs file, or a folder with a .slnx / .sln / .csproj");
     help.WriteLine("            (several inputs convert into one crate)");
     help.WriteLine("  [output]  output folder (default: generated/<name>)");
-    help.WriteLine("  -c        MSBuild configuration for project inputs (default: Debug)");
+    help.WriteLine();
+    help.WriteLine("  -o, --out <folder>            output folder; required with several inputs");
+    help.WriteLine("  -c, --configuration <name>    MSBuild configuration for projects (default: Debug)");
+    help.WriteLine("  -h, --help                    show this help");
     return args.Length == 0 ? 2 : 0;
 }
 
@@ -62,6 +65,12 @@ for (var i = 0; i < args.Length; i++)
 
         configuration = args[i];
         continue;
+    }
+
+    if (args[i].StartsWith('-'))
+    {
+        Console.Error.WriteLine($"error: unknown option '{args[i]}'. Run cs2r --help for usage.");
+        return 1;
     }
 
     inputs.Add(args[i]);
@@ -115,52 +124,44 @@ Console.WriteLine($"[transpiler] {resolved.SourceFiles.Count} source file(s)");
 
 // Parse every source file into ONE compilation so the SemanticModel resolves types across files.
 phaseTimer.Restart();
+// A compilation accepts only one language version, so every file is parsed with the newest version any
+// project asks for. This Roslyn has C# 14 only as `preview`, which is also what `latest` means to the SDK.
 static LanguageVersion ParseLanguageVersion(string value)
 {
-    if (value.Equals("preview", StringComparison.OrdinalIgnoreCase)) return LanguageVersion.Preview;
-    if (value.Equals("latest", StringComparison.OrdinalIgnoreCase)) return LanguageVersion.Latest;
+    if (!LanguageVersionFacts.TryParse(value.Trim(), out var version)
+        || version is LanguageVersion.Default or LanguageVersion.Latest or LanguageVersion.LatestMajor)
+        return LanguageVersion.Preview;
 
-    var number = value.Trim();
-    if (number.EndsWith(".0", StringComparison.Ordinal))
-        number = number[..^2];
-    if (Enum.TryParse<LanguageVersion>($"CSharp{number}", out var version))
-        return version;
-
-    return LanguageVersion.Default;
+    return version;
 }
 
-CSharpParseOptions ParseOptions(string path)
-{
-    var options = resolved.OptionsFor(path);
-    return new CSharpParseOptions(
-        ParseLanguageVersion(options.LanguageVersion),
-        DocumentationMode.Parse,
-        SourceCodeKind.Regular,
-        options.PreprocessorSymbols);
-}
+var languageVersion = resolved.SourceFiles
+    .Select(file => ParseLanguageVersion(resolved.OptionsFor(file).LanguageVersion))
+    .Max();
+
+CSharpParseOptions ParseOptions(IEnumerable<string> symbols) =>
+    new(languageVersion, DocumentationMode.Parse, SourceCodeKind.Regular, symbols);
 
 var trees = resolved.SourceFiles
-    .Select(f => CSharpSyntaxTree.ParseText(File.ReadAllText(f), ParseOptions(f), path: f))
+    .Select(f => CSharpSyntaxTree.ParseText(
+        File.ReadAllText(f), ParseOptions(resolved.OptionsFor(f).PreprocessorSymbols), path: f))
     .ToList();
 
-// The source may rely on `ImplicitUsings` (global usings normally supplied by the .csproj); inject the
-// common set so the SemanticModel can resolve BCL types (System.Math, List<T>, LINQ, ...).
-var globalUsings =
-    "global using System;\n" +
-    "global using System.Collections.Generic;\n" +
-    "global using System.IO;\n" +
-    "global using System.Linq;\n" +
-    "global using System.Net.Http;\n" +
-    "global using System.Threading;\n" +
-    "global using System.Threading.Tasks;\n";
+// Global usings come from each project's `Using` items. A lone .cs file has no project to declare them,
+// so it gets the SDK's usual set.
+var globalUsings = (resolved.SourceOptions?.Values.Distinct() ?? [])
+    .SelectMany(options => options.GlobalUsings)
+    .ToList();
 if (resolved.HasStandaloneInput)
-    globalUsings += "global using System.Numerics;\n";
-var useImplicitUsings = resolved.HasStandaloneInput
-                        || resolved.SourceOptions?.Values.Any(options => options.ImplicitUsings) == true;
-if (useImplicitUsings)
+    globalUsings.AddRange(new[]
+    {
+        "System", "System.Collections.Generic", "System.IO", "System.Linq", "System.Net.Http",
+        "System.Numerics", "System.Threading", "System.Threading.Tasks"
+    }.Select(name => $"global using {name};"));
+if (globalUsings.Count > 0)
     trees.Insert(0, CSharpSyntaxTree.ParseText(
-        globalUsings,
-        new CSharpParseOptions(LanguageVersion.Latest),
+        string.Join('\n', globalUsings.Distinct(StringComparer.Ordinal)),
+        ParseOptions([]),
         path: "_GlobalUsings.cs"));
 
 // Reference the shared framework assemblies so BCL types resolve during semantic analysis.
@@ -192,6 +193,25 @@ var compileErrors = compilation.GetDiagnostics()
     .ToList();
 foreach (var error in compileErrors.Take(50))
     Console.Error.WriteLine(error);
+
+// Conditions that affect the whole conversion; repeated in the report.
+var inputWarnings = new List<string>();
+foreach (var group in resolved.UnconvertedReferences().GroupBy(link => link.From))
+{
+    var missing = group.Select(link => Path.GetDirectoryName(link.To)!).ToList();
+    inputWarnings.Add(
+        $"{Path.GetFileName(group.Key)} references projects that are not being converted: "
+        + $"{string.Join(", ", group.Select(link => Path.GetFileName(link.To)))}. Their types are unknown. "
+        + "Convert them together: cs2r "
+        + string.Join(" ", missing.Prepend(Path.GetDirectoryName(group.Key)!).Select(path => $"\"{path}\""))
+        + " -o <output>");
+}
+if (languageVersion == LanguageVersion.Preview && trees.Any(tree =>
+        tree.GetDiagnostics().Any(diagnostic => diagnostic.Severity == DiagnosticSeverity.Error)))
+    inputWarnings.Add("Some source could not be parsed. cs2r reads C# up to version 13 and part of C# 14; "
+                      + "newer syntax must be rewritten before converting.");
+foreach (var warning in inputWarnings)
+    Console.Error.WriteLine($"warning: {warning}");
 if (resolved.IsSingleFile && compileErrors.Count > 0)
     return 1;
 if (compileErrors.Count > 0)
@@ -209,7 +229,7 @@ var worker = new Thread(
         try
         {
             exitCode = Converter.Run(
-                compilation, trees, output, resolved.IsSingleFile, compileErrors.Count);
+                compilation, trees, output, resolved.IsSingleFile, compileErrors.Count, inputWarnings);
         }
         catch (Exception ex)
         {

@@ -17,13 +17,14 @@ namespace cs2r.Pipeline;
 internal static class Converter
 {
     public static int Run(CSharpCompilation compilation, IReadOnlyList<SyntaxTree> trees, string outputDir,
-        bool singleFile, int compileErrors = 0)
+        bool singleFile, int compileErrors = 0, IReadOnlyList<string>? inputWarnings = null)
     {
         var stagingDir = OutputManifest.BeginRun(outputDir);
         try
         {
             var result = RunCore(
-                compilation, trees, stagingDir, outputDir, singleFile, compileErrors);
+                compilation, trees, stagingDir, outputDir, singleFile, compileErrors,
+                inputWarnings ?? Array.Empty<string>());
             OutputManifest.Commit(stagingDir, outputDir);
             return result;
         }
@@ -39,7 +40,8 @@ internal static class Converter
         string outputDir,
         string displayedOutputDir,
         bool singleFile,
-        int compileErrors)
+        int compileErrors,
+        IReadOnlyList<string> inputWarnings)
     {
         Directory.CreateDirectory(outputDir);
 
@@ -77,6 +79,7 @@ internal static class Converter
         Translate.ResetNullabilityFacts();
         Translate.DowncastPairs = CollectDowncastPairs(compilation, trees);
 
+        var aliasing = new ReferenceAliasing(compilation);
         foreach (var tree in trees)
         {
             if (tree.FilePath == "_GlobalUsings.cs" || (!singleFile && IsPureTestFile(tree))) continue;
@@ -99,6 +102,9 @@ internal static class Converter
                     {
                         case InterfaceDeclarationSyntax iface: lowerer.LowerInterface(module, iface); break;
                         case EnumDeclarationSyntax en: lowerer.LowerEnum(module, en); break;
+                        case ExtensionDeclarationSyntax extension:
+                            lowerer.Notes.Add($"extension: `extension{extension.ParameterList}` block (C# 14) is not converted");
+                            break;
                         case TypeDeclarationSyntax tds: lowerer.LowerInto(module, tds); break;
                     }
 
@@ -115,7 +121,8 @@ internal static class Converter
             sources.Add(new ConvUnit(tree, Unique(tree), module, lowerer.Notes.ToList(),
                 StructuredCrate.NamespaceToPath(tree), StructuredCrate.TopLevelExports(tree), false, threw, 0)
             {
-                UnmappedTypeCandidates = lowerer.UnmappedTypeCandidates
+                UnmappedTypeCandidates = lowerer.UnmappedTypeCandidates,
+                Warnings = lowerer.Warnings.Concat(aliasing.Analyze(tree)).ToList()
             });
         }
 
@@ -371,21 +378,22 @@ internal static class Converter
             preludeItems.Add(RenderErrorEnum(errorVariants));
 
         if (singleFile)
-            EmitSingleFile(outputDir, sources);
+            EmitSingleFile(outputDir, sources, preludeItems);
         else
             EmitCrate(outputDir, sources, tests, preludeItems);
 
         var report = ReportWriter.Build(
-            sources, tests, portedTests, skippedTests, singleFile, outputDir, compileErrors);
+            sources, tests, portedTests, skippedTests, singleFile, compileErrors, inputWarnings);
         File.WriteAllText(Path.Combine(outputDir, "report.md"), report);
         var jsonReport = ReportWriter.BuildJson(
-            sources, tests, portedTests, skippedTests, singleFile, analysisFailed, compileErrors);
+            sources, tests, portedTests, skippedTests, singleFile, analysisFailed, compileErrors, inputWarnings);
         File.WriteAllText(Path.Combine(outputDir, "report.json"), jsonReport);
 
         Console.WriteLine($"  source files    : {sources.Count}");
         Console.WriteLine($"  tests converted : {portedTests}"
                           + (skippedTests > 0 ? $" ({skippedTests} skipped)" : string.Empty));
         Console.WriteLine($"  gaps            : {sources.Sum(s => s.Notes.Count)} construct(s) unmapped");
+        Console.WriteLine($"  warnings        : {sources.Sum(s => s.Warnings.Count)} place(s) may behave differently");
         Console.WriteLine($"  output          : {displayedOutputDir}");
         Console.WriteLine($"  report          : {Path.Combine(displayedOutputDir, "report.md")}");
         if (!singleFile)
@@ -507,17 +515,20 @@ internal static class Converter
 
     // A single .cs -> a single .rs (best effort). Standalone file, so prepend the common std imports
     // the generated code may reference; richer BCL shims are only available in the folder/crate mode.
-    private static void EmitSingleFile(string outputDir, List<ConvUnit> sources)
+    private static void EmitSingleFile(string outputDir, List<ConvUnit> sources,
+        IReadOnlyList<string> preludeItems)
     {
         var stem = sources.Count > 0
             ? Naming.ToSnake(Path.GetFileNameWithoutExtension(sources[0].Tree.FilePath))
             : "output";
         var body = "// Generated from C# by the transpiler.\n" +
                    "#![allow(unused_imports, unused_variables, dead_code)]\n" +
-                   "use std::collections::{HashMap, HashSet, VecDeque};\n\n" +
+                   "use std::cell::RefCell;\nuse std::collections::{HashMap, HashSet, VecDeque};\n" +
+                   "use std::rc::Rc;\nuse std::sync::{Arc, LazyLock, Mutex};\n\n" +
+                   string.Concat(preludeItems.Select(item => item + "\n\n")) +
                    string.Join("\n", sources.Select(s => s.Body));
         var entries = sources.SelectMany(s => s.Module.Functions).Where(f =>
-            !f.IsFallible && f.Symbol is
+            f.Symbol is
             {
                 Name: "Main", IsStatic: true, Arity: 0,
                 Parameters.Length: 0 or 1, ContainingType.Arity: 0,
@@ -542,8 +553,14 @@ internal static class Converter
                     _ => argument
                 };
             var call = $"{entry.Name}({argument})";
-            if (entry.ReturnType is PrimType { Name: "i32" }) call = $"std::process::exit({call})";
-            body += $"\nfn main() {{ {call}; }}\n";
+            var returnsCode = entry.Symbol!.ReturnType.SpecialType == SpecialType.System_Int32;
+            body += entry.ReturnType is ResultType
+                ? $"\nfn main() {{\n    match {call} {{\n" +
+                  $"        Ok({(returnsCode ? "code" : "_")}) => {(returnsCode ? "std::process::exit(code)" : "{}")},\n" +
+                  "        Err(error) => {\n" +
+                  "            eprintln!(\"Unhandled exception: {error:?}\");\n" +
+                  "            std::process::exit(1);\n        }\n    }\n}\n"
+                : $"\nfn main() {{ {(returnsCode ? $"std::process::exit({call})" : call)}; }}\n";
         }
         File.WriteAllText(Path.Combine(outputDir, $"{stem}.rs"), body);
     }
@@ -680,6 +697,10 @@ internal sealed class ConvUnit
     public bool Threw { get; }
     public int TestCount { get; }
     public string Body { get; set; } = string.Empty;
+
+    /// <summary>Code that converted but may behave differently from the C#, unlike <see cref="Notes"/>,
+    /// which are constructs with no translation.</summary>
+    public List<string> Warnings { get; init; } = new();
 
     /// <summary>External type names this file referenced that the crate does not declare. Promoted to
     /// <see cref="Notes"/> once rendering confirms the name actually reached the output.</summary>

@@ -29,7 +29,8 @@ try {
     if ($Samples) {
         & "$PSScriptRoot/download-samples.ps1"
         foreach ($sample in (Get-Content "$PSScriptRoot/samples.json" -Raw | ConvertFrom-Json)) {
-            dotnet $cli "samples/$($sample.name)/$($sample.input)" "artifacts/samples/$($sample.name)" -c Release
+            $inputs = $sample.inputs | ForEach-Object { "samples/$($sample.name)/$_" }
+            dotnet $cli @inputs -o "artifacts/samples/$($sample.name)" -c Release
             $sampleSummary = (Get-Content "artifacts/samples/$($sample.name)/report.json" -Raw |
                 ConvertFrom-Json).summary
             if ($sampleSummary.analysisFailed -or $sampleSummary.internalFailures -or

@@ -956,9 +956,9 @@ internal sealed partial class Translate
             // Copy (PrimType) target so reading it back after the move-free assignment is sound.
             case AssignmentExpressionSyntax asn when asn.OperatorToken.Text == "=" && t is PrimType:
             {
-                var target = LowerExpr(asn.Left);
-                var value = OptionCoerce(target.Type, LowerExpr(asn.Right));
                 var stmts = new List<IrStmt>();
+                var target = OrderIndexBeforeValue(asn.Left, LowerExpr(asn.Left), asn.Right, stmts);
+                var value = OptionCoerce(target.Type, LowerExpr(asn.Right));
                 if (!TryStablePlace(target, stmts, out var place))
                     return UnsupportedPlace(t);
 
@@ -966,15 +966,20 @@ internal sealed partial class Translate
                 return new BlockExpr(stmts, place) { Type = t };
             }
 
-            case AssignmentExpressionSyntax asn when asn.OperatorToken.Text is "+=" or "-=" or "*=" or "/=" or "%=":
+            case AssignmentExpressionSyntax asn when asn.OperatorToken.Text is "+=" or "-=" or "*=" or "/=" or "%="
+                || (t is PrimType && asn.OperatorToken.Text is "<<=" or ">>=" or ">>>=" or "&=" or "|=" or "^="):
             {
-                var target = LowerExpr(asn.Left);
-                var value = LowerExpr(asn.Right);
-                var op = asn.OperatorToken.Text[..1];
-                if (LowerUpdateValue(target, op, value, false, t) is { } updated)
-                    return updated;
-
                 var stmts = new List<IrStmt>();
+                var target = OrderIndexBeforeValue(asn.Left, LowerExpr(asn.Left), asn.Right, stmts);
+                var value = LowerExpr(asn.Right);
+                var op = asn.OperatorToken.Text[..^1];
+                if (LowerUpdateValue(target, op, value, false, t) is { } updated)
+                    return stmts.Count == 0 ? updated : new BlockExpr(stmts, updated) { Type = t };
+
+                if (op is "&" or "|" or "^"
+                    && target.Type is PrimType wide && value.Type is PrimType narrow
+                    && IsIntName(wide.Name) && IsIntName(narrow.Name) && wide.Name != narrow.Name)
+                    value = new CastExpr(value, wide) { Type = wide };
                 if (!TryStablePlace(target, stmts, out var place))
                     return UnsupportedPlace(t);
 
@@ -1026,6 +1031,78 @@ internal sealed partial class Translate
         return true;
     }
 
+    // C# evaluates an assignment target's index before the right-hand side; Rust evaluates it after. That
+    // only shows when one of them changes what the other reads (`a[i++] = i`, `a[i] = i++`), so only then
+    // are the target's indices bound to temporaries first.
+    private IrExpr OrderIndexBeforeValue(ExpressionSyntax target, IrExpr place, ExpressionSyntax value,
+        List<IrStmt> prefix)
+    {
+        while (target is ParenthesizedExpressionSyntax paren) target = paren.Expression;
+        var indices = target.DescendantNodesAndSelf().OfType<ElementAccessExpressionSyntax>()
+            .Select(access => access.ArgumentList).ToList();
+        if (indices.Count == 0 || _model.GetConstantValue(value).HasValue) return place;
+
+        var readsMembers = indices.SelectMany(list => list.DescendantNodes().OfType<IdentifierNameSyntax>())
+            .Any(name => _model.GetSymbolInfo(name).Symbol is IFieldSymbol { IsConst: false, IsReadOnly: false }
+                or IPropertySymbol { DeclaringSyntaxReferences.Length: > 0 });
+        var conflict = indices.Any(ChangesVariables)
+                       || ChangesVariables(value)
+                       || (CallsSource(value) && (readsMembers || indices.Any(CallsSource)));
+        return conflict ? BindIndices(place, prefix) : place;
+    }
+
+    private IrExpr BindIndices(IrExpr place, List<IrStmt> prefix)
+    {
+        switch (place)
+        {
+            case FieldAccess field:
+                return field with { Receiver = BindIndices(field.Receiver, prefix) };
+            case IndexAccess index:
+            {
+                var receiver = BindIndices(index.Receiver, prefix);
+                if (index.Index is LiteralExpr || index.Index.Type is not PrimType { Name: var name } type
+                                               || !IsIntName(name))
+                    return index with { Receiver = receiver };
+
+                var temp = $"__idx{_placeTemp++}";
+                prefix.Add(new LetStmt(temp, type, index.Index, false));
+                return index with { Receiver = receiver, Index = new LocalRef(temp) { Type = type } };
+            }
+            default:
+                return place;
+        }
+    }
+
+    private static bool ChangesVariables(SyntaxNode node) =>
+        node.DescendantNodesAndSelf(n => n is not AnonymousFunctionExpressionSyntax).Any(n => n
+            is AssignmentExpressionSyntax
+            or PostfixUnaryExpressionSyntax { OperatorToken.RawKind: (int)SyntaxKind.PlusPlusToken
+                or (int)SyntaxKind.MinusMinusToken }
+            or PrefixUnaryExpressionSyntax { OperatorToken.RawKind: (int)SyntaxKind.PlusPlusToken
+                or (int)SyntaxKind.MinusMinusToken }
+            or ArgumentSyntax { RefKindKeyword.RawKind: (int)SyntaxKind.RefKeyword or (int)SyntaxKind.OutKeyword });
+
+    private bool CallsSource(SyntaxNode node) =>
+        node.DescendantNodesAndSelf(n => n is not AnonymousFunctionExpressionSyntax)
+            .OfType<InvocationExpressionSyntax>()
+            .Any(call => _model.GetSymbolInfo(call).Symbol is { DeclaringSyntaxReferences.Length: > 0 });
+
+    // `x >>> n`: shift the bits as the unsigned type of the same width, so the sign bit is not copied in.
+    private static IrExpr LogicalShiftRight(IrExpr left, PrimType type, IrExpr count)
+    {
+        var unsigned = new PrimType("u" + type.Name[1..]);
+        var u32 = new PrimType("u32");
+        var borrowed = new CallExpr($"std::borrow::Borrow::<{type.Name}>::borrow",
+            [new UnaryExpr("&", left) { Type = left.Type }]) { Type = type };
+        var value = new UnaryExpr("*", borrowed) { Type = type };
+        var shifted = new CallExpr($"{unsigned.Name}::wrapping_shr",
+            [
+                unsigned == type ? value : new CastExpr(value, unsigned) { Type = unsigned },
+                new CastExpr(count, u32) { Type = u32 }
+            ]) { Type = unsigned };
+        return unsigned == type ? shifted : new CastExpr(shifted, type) { Type = type };
+    }
+
     private IrExpr? WrappedUpdateValue(IrExpr place, string op, IrExpr value)
     {
         if (place.Type is not PrimType type)
@@ -1062,6 +1139,13 @@ internal sealed partial class Translate
         var operationType = type.Name is "i8" or "u8" or "i16" or "u16"
             ? PrimType.I32
             : type;
+
+        if (op == ">>>")
+        {
+            var logical = LogicalShiftRight(
+                new CastExpr(place, operationType) { Type = operationType }, operationType, value);
+            return operationType == type ? logical : new CastExpr(logical, type) { Type = type };
+        }
 
         if (op is "<<" or ">>")
         {
@@ -1408,8 +1492,15 @@ internal sealed partial class Translate
 
         // Shift operators apply C#'s unary numeric promotion to the LEFT operand too: a
         // byte/sbyte/short/ushort/char is promoted to int before shifting (`ushort >> 8` -> i32).
-        if (op is "<<" or ">>" && IsSmallIntOrCharOperand(bin.Left))
+        if (op is "<<" or ">>" or ">>>" && IsSmallIntOrCharOperand(bin.Left))
             left = new CastExpr(left, PrimType.I32) { Type = PrimType.I32 };
+
+        if (op == ">>>")
+        {
+            if (t is PrimType shifted && IsIntName(shifted.Name)) return LogicalShiftRight(left, shifted, right);
+            Notes.Add($"unsigned shift: `{Trunc(bin.ToString())}`");
+            return new RawExpr("todo!(\"unsigned shift\")") { Type = t };
+        }
 
         // Reconcile differing integer WIDTHS: C# implicitly widens both operands to a common integer
         // type (`long ^ int` -> both i64, `ulong + uint` -> both u64), but Rust rejects a mixed-width

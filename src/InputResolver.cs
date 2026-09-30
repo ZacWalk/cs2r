@@ -18,7 +18,9 @@ internal sealed record ResolvedInput(
     string? Error,
     IReadOnlyDictionary<string, ProjectCompileOptions>? SourceOptions = null,
     IReadOnlyList<string>? ReferenceFiles = null,
-    bool HasStandaloneInput = false)
+    bool HasStandaloneInput = false,
+    IReadOnlyList<string>? ProjectFiles = null,
+    IReadOnlyList<ProjectLink>? ProjectReferences = null)
 {
     public static ResolvedInput Fail(string error) =>
         new(Array.Empty<string>(), false, string.Empty, error);
@@ -27,18 +29,31 @@ internal sealed record ResolvedInput(
         SourceOptions is not null && SourceOptions.TryGetValue(sourceFile, out var options)
             ? options
             : ProjectCompileOptions.Default;
+
+    /// <summary>References to projects that are not part of this conversion, so their types are unknown.</summary>
+    public IReadOnlyList<ProjectLink> UnconvertedReferences()
+    {
+        var converted = (ProjectFiles ?? Array.Empty<string>()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return (ProjectReferences ?? Array.Empty<ProjectLink>())
+            .Where(link => !converted.Contains(link.To))
+            .Distinct()
+            .ToList();
+    }
 }
+
+/// <summary>A <c>ProjectReference</c>, as full paths.</summary>
+internal sealed record ProjectLink(string From, string To);
 
 internal sealed record ProjectCompileOptions(
     string[] PreprocessorSymbols,
     string LanguageVersion,
     string Nullable,
-    bool ImplicitUsings,
+    string[] GlobalUsings,
     bool AllowUnsafeBlocks,
     bool CheckForOverflowUnderflow)
 {
     public static ProjectCompileOptions Default { get; } = new(
-        Array.Empty<string>(), string.Empty, string.Empty, false, false, false);
+        Array.Empty<string>(), string.Empty, string.Empty, Array.Empty<string>(), false, false);
 }
 
 internal static class InputResolver
@@ -61,11 +76,15 @@ internal static class InputResolver
         var referenceFiles = new List<string>();
         var referenceSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var hasStandaloneInput = false;
+        var projectFiles = new List<string>();
+        var projectReferences = new List<ProjectLink>();
         foreach (var input in inputs)
         {
             var one = Resolve(input, configuration);
             if (one.Error is not null) return one;
             hasStandaloneInput |= one.HasStandaloneInput;
+            projectFiles.AddRange(one.ProjectFiles ?? Array.Empty<string>());
+            projectReferences.AddRange(one.ProjectReferences ?? Array.Empty<ProjectLink>());
             labels.Add(Path.GetFileNameWithoutExtension(one.Label));
             foreach (var f in one.SourceFiles)
             {
@@ -81,7 +100,8 @@ internal static class InputResolver
         }
 
         return new ResolvedInput(
-            files, false, string.Join("+", labels), null, sourceOptions, referenceFiles, hasStandaloneInput);
+            files, false, string.Join("+", labels), null, sourceOptions, referenceFiles, hasStandaloneInput,
+            projectFiles, projectReferences);
     }
 
     public static ResolvedInput Resolve(string input, string configuration = "Debug")
@@ -133,9 +153,12 @@ internal static class InputResolver
         var sourceOptions = new Dictionary<string, ProjectCompileOptions>(StringComparer.OrdinalIgnoreCase);
         var referenceFiles = new List<string>();
         var referenceSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var projectReferences = new List<ProjectLink>();
         foreach (var proj in projects)
         {
             var evaluation = CompileItems(proj, configuration);
+            projectReferences.AddRange(evaluation.ProjectReferences
+                .Select(reference => new ProjectLink(Path.GetFullPath(proj), reference)));
             foreach (var f in evaluation.SourceFiles)
             {
                 if (seen.Add(f))
@@ -154,7 +177,8 @@ internal static class InputResolver
                 "Is the project restorable?");
 
         return new ResolvedInput(
-            files, false, Path.GetFileName(projectFile), null, sourceOptions, referenceFiles);
+            files, false, Path.GetFileName(projectFile), null, sourceOptions, referenceFiles,
+            ProjectFiles: projects.Select(Path.GetFullPath).ToList(), ProjectReferences: projectReferences);
     }
 
     // The project paths referenced by a .sln / .slnx, resolved via `dotnet sln <sln> list`.
@@ -197,7 +221,8 @@ internal static class InputResolver
     private sealed record ProjectEvaluation(
         List<string> SourceFiles,
         ProjectCompileOptions Options,
-        List<string> ReferenceFiles);
+        List<string> ReferenceFiles,
+        List<string> ProjectReferences);
 
     // The source, compiler options and resolved metadata references for one C# project.
     private static ProjectEvaluation CompileItems(string projectFile, string configuration)
@@ -214,13 +239,13 @@ internal static class InputResolver
             "msbuild", projectFile,
             "-getProperty:TargetFramework", "-getProperty:TargetFrameworks",
             "-getProperty:DefineConstants", "-getProperty:LangVersion", "-getProperty:Nullable",
-            "-getProperty:ImplicitUsings", "-getProperty:AllowUnsafeBlocks",
+            "-getProperty:AllowUnsafeBlocks",
             "-getProperty:CheckForOverflowUnderflow",
-            "-getItem:Compile", $"-p:Configuration={configuration}", "-nologo");
+            "-getItem:Compile", "-getItem:Using", "-getItem:ProjectReference", $"-p:Configuration={configuration}", "-nologo");
         if (output is null)
         {
             Console.Error.WriteLine($"error: dotnet msbuild failed for '{projectFile}':\n{Detail(error)}");
-            return new ProjectEvaluation(files, ProjectCompileOptions.Default, new List<string>());
+            return new ProjectEvaluation(files, ProjectCompileOptions.Default, new List<string>(), new List<string>());
         }
 
         var options = ParseProjectOptions(output);
@@ -233,15 +258,15 @@ internal static class InputResolver
                 "msbuild", projectFile, "-target:AddImplicitDefineConstants",
                 "-getProperty:TargetFramework", "-getProperty:TargetFrameworks",
                 "-getProperty:DefineConstants", "-getProperty:LangVersion", "-getProperty:Nullable",
-                "-getProperty:ImplicitUsings", "-getProperty:AllowUnsafeBlocks",
+                "-getProperty:AllowUnsafeBlocks",
                 "-getProperty:CheckForOverflowUnderflow",
-                "-getItem:Compile", $"-p:TargetFramework={tfm}",
+                "-getItem:Compile", "-getItem:Using", "-getItem:ProjectReference", $"-p:TargetFramework={tfm}",
                 $"-p:Configuration={configuration}", "-nologo");
             if (targetedOutput.Output is null)
             {
                 Console.Error.WriteLine(
                     $"error: dotnet msbuild failed for '{projectFile}' ({tfm}):\n{Detail(targetedOutput.Error)}");
-                return new ProjectEvaluation(files, options, new List<string>());
+                return new ProjectEvaluation(files, options, new List<string>(), ParseProjectReferences(output));
             }
 
             output = targetedOutput.Output;
@@ -271,7 +296,7 @@ internal static class InputResolver
             references = ParseReferencePaths(referenceOutput);
         }
 
-        return new ProjectEvaluation(files, options, references);
+        return new ProjectEvaluation(files, options, references, ParseProjectReferences(output));
     }
 
     private static ProjectCompileOptions ParseProjectOptions(string output)
@@ -289,12 +314,12 @@ internal static class InputResolver
                 properties.TryGetProperty(name, out var value) ? value.GetString() ?? string.Empty : string.Empty;
 
             var defines = Get("DefineConstants")
-                .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                .Split([';', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
             return new ProjectCompileOptions(
                 defines,
                 Get("LangVersion"),
                 Get("Nullable"),
-                IsEnabled(Get("ImplicitUsings")),
+                ParseGlobalUsings(doc.RootElement),
                 IsEnabled(Get("AllowUnsafeBlocks")),
                 IsEnabled(Get("CheckForOverflowUnderflow")));
         }
@@ -303,6 +328,57 @@ internal static class InputResolver
             return ProjectCompileOptions.Default;
         }
     }
+
+    // `Using` items: the SDK's ImplicitUsings set (when enabled) plus any the project declares itself.
+    private static string[] ParseGlobalUsings(JsonElement root)
+    {
+        return ItemsNamed(root, "Using")
+            .Select(item =>
+            {
+                var alias = Metadata(item, "Alias");
+                return "global using "
+                       + (Metadata(item, "Static").Equals("true", StringComparison.OrdinalIgnoreCase) ? "static " : "")
+                       + (alias.Length > 0 ? alias + " = " : "")
+                       + Metadata(item, "Identity") + ";";
+            })
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+    }
+
+    // Projects whose types this one can use. Analyzers and build-order-only references carry no types.
+    private static List<string> ParseProjectReferences(string output)
+    {
+        var body = JsonBody(output);
+        if (body is null) return new List<string>();
+
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            return ItemsNamed(doc.RootElement, "ProjectReference")
+                .Where(item => !Metadata(item, "ReferenceOutputAssembly")
+                                   .Equals("false", StringComparison.OrdinalIgnoreCase)
+                               && !Metadata(item, "OutputItemType")
+                                   .Equals("Analyzer", StringComparison.OrdinalIgnoreCase))
+                .Select(item => Metadata(item, "FullPath"))
+                .Where(path => path.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
+                .Select(Path.GetFullPath)
+                .ToList();
+        }
+        catch (JsonException)
+        {
+            return new List<string>();
+        }
+    }
+
+    private static List<JsonElement> ItemsNamed(JsonElement root, string name) =>
+        root.TryGetProperty("Items", out var items)
+        && items.TryGetProperty(name, out var list)
+        && list.ValueKind == JsonValueKind.Array
+            ? list.EnumerateArray().ToList()
+            : new List<JsonElement>();
+
+    private static string Metadata(JsonElement item, string name) =>
+        item.TryGetProperty(name, out var value) ? value.GetString() ?? string.Empty : string.Empty;
 
     private static bool IsEnabled(string value) =>
         value.Equals("true", StringComparison.OrdinalIgnoreCase)
