@@ -1,0 +1,10 @@
+[
+  { "name": "C-Sharp", "repo": "TheAlgorithms/C-Sharp", "commit": "96e2905cab7bc6b33ac0a34ee5bb82ddccbcbb6c", "input": "Algorithms" },
+  { "name": "CardinalityEstimation", "repo": "saguiitay/CardinalityEstimation", "commit": "ac6ac048d64101f996462cdeca59b73020580dec", "input": "CardinalityEstimation" },
+  { "name": "CRC32C.NET", "repo": "robertvazan/crc32c.net", "commit": "56f8b5fe6c1d0244cfc771568cc70aeef3c1d06c", "input": "Crc32C.NET" },
+  { "name": "DiffPlex", "repo": "mmanela/diffplex", "commit": "f500e73f28e28813f942f1f16dec5a34b40e48e3", "input": "DiffPlex" },
+  { "name": "Humanizer", "repo": "Humanizr/Humanizer", "commit": "f9292aa90948de0aea2d4fa7d6549b1b2432c0fb", "input": "src/Humanizer" },
+  { "name": "K4os.Compression.LZ4", "repo": "MiloszKrajewski/K4os.Compression.LZ4", "commit": "67701f7ce624564dad5df0fe87c573e339f96a33", "input": "src/K4os.Compression.LZ4" },
+  { "name": "Markdig", "repo": "xoofx/markdig", "commit": "fc705234fa211d179ee1d5e7656b51ab99f70ca9", "input": "src/Markdig" },
+  { "name": "odata.net", "repo": "OData/odata.net", "commit": "730abcf60a22cc5702b28cd86fc22d569fcc955b", "input": "src/Microsoft.OData.Core" }
+]

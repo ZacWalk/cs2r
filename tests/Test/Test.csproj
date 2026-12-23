@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Conversion-regression fixture: a self-contained C# assembly of small, pure
+    functions that each exercise one important C# construct, plus NUnit tests
+    asserting the exact runtime behaviour. It is an INPUT to the transpiler, not
+    part of the tool.
+
+    Convert it and run the ported tests from the repo root with:  pwsh scripts/test.ps1
+    A regression that emits wrong-but-compiling Rust trips an assertion; one that
+    breaks codegen drops the converted-test count. Watch both.
+
+    You can also validate the fixture as ordinary C# (proves the assertions are
+    correct before conversion) with `dotnet test` here.
+  -->
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
+    <PackageReference Include="NUnit" Version="3.14.0" />
+    <PackageReference Include="NUnit3TestAdapter" Version="4.6.0" />
+  </ItemGroup>
+
+</Project>
