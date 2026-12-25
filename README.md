@@ -23,6 +23,8 @@ cargo test --manifest-path generated/test/Cargo.toml
 
 Conversion is best effort. Check `report.md` or `report.json` in the output folder for gaps and skipped tests. Unsupported constructs can produce `todo!()` placeholders. Always compile and test the result.
 
+Project conversions resolve MSBuild compile items, references, language version, target-framework symbols and nullable settings. Pass `-c Debug|Release|...` to select the same configuration as the project build (the default is `Debug`). `report.json` also records C# compile errors. Later runs replace only files tracked by `cs2r-manifest.json` and preserve unrelated files. NUnit tests are ported for project/solution inputs; single-file output is standalone Rust and reports tests as skipped.
+
 ## Tests
 
 With PowerShell 7.4+ and Python 3, run `pwsh scripts/test.ps1`. GitHub Actions runs the same checks: native C# NUnit tests, the corresponding Rust tests and CLI integration tests.

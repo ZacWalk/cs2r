@@ -7,7 +7,7 @@ namespace cs2r.Pipeline;
 internal static class ReportWriter
 {
     public static string Build(List<ConvUnit> sources, List<ConvUnit> tests, int portedTests, int skippedTests,
-        bool singleFile, string outputDir)
+        bool singleFile, string outputDir, int compileErrors = 0)
     {
         var sb = new StringBuilder();
         var converted = sources.Count(s => s.Notes.Count == 0 && !s.Threw);
@@ -22,6 +22,8 @@ internal static class ReportWriter
         sb.AppendLine($"| Source files | {sources.Count} |");
         sb.AppendLine($"| Fully converted | {converted} |");
         sb.AppendLine($"| Converted with gaps | {withGaps} |");
+        if (compileErrors > 0)
+            sb.AppendLine($"| C# compile errors | {compileErrors} |");
         if (portedTests > 0 || skippedTests > 0)
             sb.AppendLine($"| Tests converted | {portedTests}{(skippedTests > 0 ? $" ({skippedTests} skipped)" : "")} |");
         sb.AppendLine();
@@ -92,7 +94,7 @@ internal static class ReportWriter
     }
 
     public static string BuildJson(List<ConvUnit> sources, List<ConvUnit> tests, int portedTests,
-        int skippedTests, bool singleFile, bool analysisFailed)
+        int skippedTests, bool singleFile, bool analysisFailed, int compileErrors = 0)
     {
         static object FileEntry(ConvUnit unit) => new
         {
@@ -121,6 +123,7 @@ internal static class ReportWriter
                 sourceFilesWithGaps = sources.Count(s => s.Notes.Count > 0 || s.Threw),
                 testsConverted = portedTests,
                 testsSkipped = skippedTests,
+                compileErrors,
                 analysisFailed,
                 internalFailures
             },

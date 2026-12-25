@@ -104,6 +104,12 @@ internal static class MutabilityAnalysis
             case PanicStmt { DynMessage: { } dm }:
                 VisitExpr(dm, mutated, ref selfMutated);
                 break;
+            case MatchStmt ms:
+                VisitExpr(ms.Scrutinee, mutated, ref selfMutated);
+                foreach (var arm in ms.Arms)
+                    foreach (var statement in arm.Body)
+                        Visit(statement, mutated, ref selfMutated, escaping);
+                break;
             case ThrowStmt { DynMessage: { } tdm }:
                 VisitExpr(tdm, mutated, ref selfMutated);
                 break;
@@ -168,7 +174,11 @@ internal static class MutabilityAnalysis
             case MethodCallExpr m:
                 // Synthesized container methods carry no C# symbol. User methods are marked by the
                 // whole-program fixpoint once their body proves they require `&mut self`.
-                if (IsMutatingRustMethod(m.Method) || IsMutableReceiverMethod(m.Symbol))
+                var userDefined = m.Symbol is not null
+                    && m.Symbol.OriginalDefinition.Locations.Any(location => location.IsInSource);
+                if (userDefined
+                        ? IsMutableReceiverMethod(m.Symbol)
+                        : IsMutatingRustMethod(m.Method) || IsMutableReceiverMethod(m.Symbol))
                     MarkTarget(m.Receiver, mutated, ref selfMutated);
 
                 VisitExpr(m.Receiver, mutated, ref selfMutated);
@@ -212,6 +222,15 @@ internal static class MutabilityAnalysis
             case LetExpr le:
                 VisitExpr(le.Init, mutated, ref selfMutated);
                 VisitExpr(le.Body, mutated, ref selfMutated);
+                break;
+            case MatchExpr me:
+                VisitExpr(me.Scrutinee, mutated, ref selfMutated);
+                foreach (var arm in me.Arms)
+                {
+                    if (arm.Guard is not null)
+                        VisitExpr(arm.Guard, mutated, ref selfMutated);
+                    VisitExpr(arm.Body, mutated, ref selfMutated);
+                }
                 break;
             case BlockExpr be:
                 foreach (var bs in be.Stmts)
@@ -352,6 +371,11 @@ internal static class MutabilityAnalysis
                 foreach (var b in c.Handler)
                     ApplyLetMut(b, mutated);
                 foreach (var b in tc.Finally) ApplyLetMut(b, mutated);
+                break;
+            case MatchStmt ms:
+                foreach (var arm in ms.Arms)
+                    foreach (var statement in arm.Body)
+                        ApplyLetMut(statement, mutated);
                 break;
             case BlockStmt blk:
                 foreach (var b in blk.Stmts) ApplyLetMut(b, mutated);

@@ -119,9 +119,13 @@ internal sealed partial class Translate
             case SpecialType.System_Int16: return new PrimType("i16") { CSharp = t };
             case SpecialType.System_UInt16: return new PrimType("u16") { CSharp = t };
             case SpecialType.System_UInt32: return new PrimType("u32") { CSharp = t };
-            case SpecialType.System_Double:
-            case SpecialType.System_Single: return PrimType.F64 with { CSharp = t };
-            case SpecialType.System_Decimal: return PrimType.F64 with { CSharp = t };
+            case SpecialType.System_Double: return PrimType.F64 with { CSharp = t };
+            case SpecialType.System_Single: return new PrimType("f32") { CSharp = t };
+            case SpecialType.System_Decimal:
+                const string decimalGap =
+                    "numeric: System.Decimal is represented as f64 and is not exact";
+                if (!Notes.Contains(decimalGap, StringComparer.Ordinal)) Notes.Add(decimalGap);
+                return PrimType.F64 with { CSharp = t };
             case SpecialType.System_Boolean: return PrimType.Bool with { CSharp = t };
             case SpecialType.System_Char: return new PrimType("char") { CSharp = t };
             case SpecialType.System_String: return new StringType { CSharp = t };
@@ -937,7 +941,8 @@ internal sealed partial class Translate
             return new MethodCallExpr(receiver, snake, Array.Empty<IrExpr>(), prop.GetMethod) { Type = retTy };
         }
 
-        return new FieldAccess(receiver, snake) { Type = DeclaredOptionType(prop, t) };
+        return new FieldAccess(receiver, FieldRustName(prop, snake))
+            { Type = DeclaredOptionType(prop, t) };
     }
 
     // The prelude `MemoryStream`/`Stream` shim's `Length`/`Position` are inherent METHODS. Returns the

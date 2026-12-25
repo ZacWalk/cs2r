@@ -389,6 +389,7 @@ internal sealed record IrFunction(
 
     /// <summary>Set by <see cref="FallibilityAnalysis" />: this method can fail (returns `Result`).</summary>
     public bool IsFallible { get; set; }
+    public List<string> Gaps { get; init; } = new();
 
     /// <summary>Generic type parameters declared on this method (e.g. `U` in `fn foo&lt;U&gt;`).</summary>
     public IReadOnlyList<string> TypeParams { get; init; } = Array.Empty<string>();

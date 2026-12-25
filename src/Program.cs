@@ -26,15 +26,18 @@ if (args.Length < 1 || args[0] is "-h" or "--help" or "/?")
     var help = args.Length == 0 ? Console.Error : Console.Out;
     help.WriteLine("Usage: cs2r <input> [output]");
     help.WriteLine("       cs2r <input>... -o <output>");
+    help.WriteLine("       cs2r <input> -c <configuration>");
     help.WriteLine();
     help.WriteLine("  <input>   a .cs file, or a folder with a .slnx / .sln / .csproj");
     help.WriteLine("            (several inputs convert into one crate)");
     help.WriteLine("  [output]  output folder (default: generated/<name>)");
+    help.WriteLine("  -c        MSBuild configuration for project inputs (default: Debug)");
     return args.Length == 0 ? 2 : 0;
 }
 
 var inputs = new List<string>();
 string? output = null;
+var configuration = "Debug";
 for (var i = 0; i < args.Length; i++)
 {
     if (args[i] is "-o" or "--out")
@@ -49,6 +52,18 @@ for (var i = 0; i < args.Length; i++)
         continue;
     }
 
+    if (args[i] is "-c" or "--configuration")
+    {
+        if (++i >= args.Length)
+        {
+            Console.Error.WriteLine("error: -c requires a configuration name");
+            return 1;
+        }
+
+        configuration = args[i];
+        continue;
+    }
+
     inputs.Add(args[i]);
 }
 
@@ -56,6 +71,19 @@ for (var i = 0; i < args.Length; i++)
 // present every positional argument is an input, so any number of projects can be combined.
 if (output is null && inputs.Count == 2)
 {
+    static bool LooksLikeInput(string path) =>
+        (File.Exists(path) && path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
+        || (Directory.Exists(path)
+            && (Directory.EnumerateFiles(path, "*.slnx").Any()
+                || Directory.EnumerateFiles(path, "*.sln").Any()
+                || Directory.EnumerateFiles(path, "*.csproj").Any()));
+
+    if (LooksLikeInput(inputs[1]))
+    {
+        Console.Error.WriteLine("error: several inputs need `-o <output>` to name the output folder");
+        return 1;
+    }
+
     output = inputs[1];
     inputs.RemoveAt(1);
 }
@@ -68,7 +96,7 @@ if (inputs.Count == 0)
 
 var totalTimer = Stopwatch.StartNew();
 var phaseTimer = Stopwatch.StartNew();
-var resolved = InputResolver.Resolve(inputs);
+var resolved = InputResolver.Resolve(inputs, configuration);
 if (resolved.Error is not null)
 {
     Console.Error.WriteLine($"error: {resolved.Error}");
@@ -87,27 +115,62 @@ Console.WriteLine($"[transpiler] {resolved.SourceFiles.Count} source file(s)");
 
 // Parse every source file into ONE compilation so the SemanticModel resolves types across files.
 phaseTimer.Restart();
+static LanguageVersion ParseLanguageVersion(string value)
+{
+    if (value.Equals("preview", StringComparison.OrdinalIgnoreCase)) return LanguageVersion.Preview;
+    if (value.Equals("latest", StringComparison.OrdinalIgnoreCase)) return LanguageVersion.Latest;
+
+    var number = value.Trim();
+    if (number.EndsWith(".0", StringComparison.Ordinal))
+        number = number[..^2];
+    if (Enum.TryParse<LanguageVersion>($"CSharp{number}", out var version))
+        return version;
+
+    return LanguageVersion.Default;
+}
+
+CSharpParseOptions ParseOptions(string path)
+{
+    var options = resolved.OptionsFor(path);
+    return new CSharpParseOptions(
+        ParseLanguageVersion(options.LanguageVersion),
+        DocumentationMode.Parse,
+        SourceCodeKind.Regular,
+        options.PreprocessorSymbols);
+}
+
 var trees = resolved.SourceFiles
-    .Select(f => CSharpSyntaxTree.ParseText(File.ReadAllText(f), path: f))
+    .Select(f => CSharpSyntaxTree.ParseText(File.ReadAllText(f), ParseOptions(f), path: f))
     .ToList();
 
 // The source may rely on `ImplicitUsings` (global usings normally supplied by the .csproj); inject the
 // common set so the SemanticModel can resolve BCL types (System.Math, List<T>, LINQ, ...).
-const string globalUsings =
+var globalUsings =
     "global using System;\n" +
     "global using System.Collections.Generic;\n" +
     "global using System.IO;\n" +
     "global using System.Linq;\n" +
     "global using System.Net.Http;\n" +
-    "global using System.Numerics;\n" +
     "global using System.Threading;\n" +
     "global using System.Threading.Tasks;\n";
-trees.Insert(0, CSharpSyntaxTree.ParseText(globalUsings, path: "_GlobalUsings.cs"));
+if (resolved.HasStandaloneInput)
+    globalUsings += "global using System.Numerics;\n";
+var useImplicitUsings = resolved.HasStandaloneInput
+                        || resolved.SourceOptions?.Values.Any(options => options.ImplicitUsings) == true;
+if (useImplicitUsings)
+    trees.Insert(0, CSharpSyntaxTree.ParseText(
+        globalUsings,
+        new CSharpParseOptions(LanguageVersion.Latest),
+        path: "_GlobalUsings.cs"));
 
 // Reference the shared framework assemblies so BCL types resolve during semantic analysis.
-var references = ((string?)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") ?? string.Empty)
-    .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
-    .Where(p => p.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+var referencePaths = resolved.ReferenceFiles is { Count: > 0 }
+    ? resolved.ReferenceFiles
+    : ((string?)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") ?? string.Empty)
+        .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries);
+var references = referencePaths
+    .Where(path => path.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) && File.Exists(path))
+    .Distinct(StringComparer.OrdinalIgnoreCase)
     .Select(p => (MetadataReference)MetadataReference.CreateFromFile(p))
     .ToList();
 
@@ -116,13 +179,23 @@ var compilation = CSharpCompilation.Create(
     trees,
     references,
     new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)
-        .WithNullableContextOptions(NullableContextOptions.Enable));
-if (resolved.IsSingleFile)
-{
-    var errors = compilation.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error).ToList();
-    foreach (var error in errors) Console.Error.WriteLine(error);
-    if (errors.Count > 0) return 1;
-}
+        .WithNullableContextOptions(
+            resolved.SourceOptions?.Values.Any(options =>
+                options.Nullable.Equals("enable", StringComparison.OrdinalIgnoreCase)) == true
+                ? NullableContextOptions.Enable
+                : NullableContextOptions.Disable)
+        .WithAllowUnsafe(resolved.SourceOptions?.Values.Any(options => options.AllowUnsafeBlocks) == true)
+        .WithOverflowChecks(
+            resolved.SourceOptions?.Values.Any(options => options.CheckForOverflowUnderflow) == true));
+var compileErrors = compilation.GetDiagnostics()
+    .Where(diagnostic => diagnostic.Severity == DiagnosticSeverity.Error)
+    .ToList();
+foreach (var error in compileErrors.Take(50))
+    Console.Error.WriteLine(error);
+if (resolved.IsSingleFile && compileErrors.Count > 0)
+    return 1;
+if (compileErrors.Count > 0)
+    Console.Error.WriteLine($"warning: project compilation reported {compileErrors.Count} error(s); output is best effort.");
 Console.WriteLine($"[timing] parse/setup: {phaseTimer.ElapsedMilliseconds} ms");
 
 // Lowering is a recursive descent over the C# AST; a deeply-nested expression (e.g. a ~200-deep
@@ -131,7 +204,19 @@ Console.WriteLine($"[timing] parse/setup: {phaseTimer.ElapsedMilliseconds} ms");
 var exitCode = 0;
 phaseTimer.Restart();
 var worker = new Thread(
-    () => exitCode = Converter.Run(compilation, trees, output, resolved.IsSingleFile),
+    () =>
+    {
+        try
+        {
+            exitCode = Converter.Run(
+                compilation, trees, output, resolved.IsSingleFile, compileErrors.Count);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"error: {ex.Message}");
+            exitCode = 1;
+        }
+    },
     256 * 1024 * 1024);
 worker.Start();
 worker.Join();

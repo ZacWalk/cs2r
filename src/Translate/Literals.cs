@@ -48,9 +48,8 @@ internal sealed partial class Translate
         };
     }
 
-    // Lowers a populated collection initializer to a Rust literal: `vec![..]` for List,
-    // `HashSet::from_iter(vec![..])` for HashSet, and `HashMap::from_iter(vec![(k,v),..])` for
-    // Dictionary (`{ {k,v} }` complex-element or `[k]=v` indexed forms).
+    // Lowers a populated collection initializer to a Rust literal: `vec![..]` for List and
+    // hasher-pinned `collect` calls for HashSet/HashMap.
     private IrExpr LowerCollectionInit(string kind, InitializerExpressionSyntax init)
     {
         if (kind == "HashMap")
@@ -67,7 +66,8 @@ internal sealed partial class Translate
                         { LowerExpr(ix.ArgumentList.Arguments[0].Expression), LowerExpr(asn.Right) }),
                 _ => new TupleExpr(new List<IrExpr> { LowerExpr(e) })
             })).ToList();
-            return new CallExpr("HashMap::from_iter", new List<IrExpr> { new ArrayInitExpr(pairs) });
+            var mapInto = new MethodCallExpr(new ArrayInitExpr(pairs), "into_iter", Array.Empty<IrExpr>(), null);
+            return new MethodCallExpr(mapInto, "collect::<HashMap<_, _>>", Array.Empty<IrExpr>(), null);
         }
 
         var elems = init.Expressions.Select(LowerExpr).ToList();
@@ -280,7 +280,8 @@ internal sealed partial class Translate
 
         return suffix switch
         {
-            "d" or "f" or "m" => num + "f64",
+            "d" or "m" => num + "f64",
+            "f" => num + "f32",
             "l" => num + "i64",
             "ul" or "lu" => num + "u64",
             _ => num

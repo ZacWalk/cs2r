@@ -55,7 +55,9 @@ internal sealed partial class Translate
                 foreach (var stmt in ctor.Body.Statements)
                 {
                     var asn = (AssignmentExpressionSyntax)((ExpressionStatementSyntax)stmt).Expression;
-                    var snake = Naming.ToSnake(FieldNameOf(asn.Left)!);
+                    var snake = FieldRustName(
+                        _model.GetSymbolInfo(asn.Left).Symbol,
+                        Naming.ToSnake(FieldNameOf(asn.Left)!));
                     var fieldType = st.Fields.FirstOrDefault(fld => fld.Name == snake)?.Type ?? UnitType.Instance;
 
                     // C# read-before-write: a bare read of an own field that this ctor has not yet
@@ -145,7 +147,9 @@ internal sealed partial class Translate
                                   || idx >= argExprs.Count)
                 return null;
 
-            inits.Add((Naming.ToSnake(fieldName), argExprs[idx]));
+            var fieldSymbol = baseCtor.ContainingType.GetMembers(fieldName)
+                .FirstOrDefault(member => member is IFieldSymbol or IPropertySymbol);
+            inits.Add((FieldRustName(fieldSymbol, Naming.ToSnake(fieldName)), argExprs[idx]));
         }
 
         return inits;
@@ -191,7 +195,7 @@ internal sealed partial class Translate
         };
         if (sym is IFieldSymbol { IsStatic: false, IsConst: false } f)
         {
-            snakeField = Naming.ToSnake(f.Name);
+            snakeField = FieldRustName(f, Naming.ToSnake(f.Name));
             return true;
         }
 

@@ -78,6 +78,8 @@ internal sealed partial class Translate
     // readonly fields. A read of one (`this.field`) is rewritten to the trait accessor call
     // `self.__field()` (a Rust trait can't touch struct fields directly). Empty otherwise.
     private readonly HashSet<string> _baseFieldAccessors = new(StringComparer.Ordinal);
+    private readonly Dictionary<ISymbol, string> _fieldNames =
+        new(SymbolEqualityComparer.Default);
 
     // Hoisted associated fns produced while lowering the current method, drained by the caller.
     private readonly List<IrFunction> _pendingHoisted = new();
@@ -88,6 +90,8 @@ internal sealed partial class Translate
     private readonly Dictionary<string, HashSet<string>> _pendingStructBounds = new(StringComparer.Ordinal);
 
     private int _chainTemp;
+    private int _checkedContext;
+    private int _placeTemp;
 
     // While lowering a non-trivial constructor body, `this`/fields resolve to this local
     // (`__self`) instead of `self`, since a Rust `new` is an associated function with no self.
@@ -204,6 +208,7 @@ internal sealed partial class Translate
                 .OrderBy(m => m.Parameters.Length)
                 .ThenBy(m => string.Join(",", m.Parameters.Select(p => p.Type.ToDisplayString())),
                     StringComparer.Ordinal)
+                .ThenBy(m => m.Name, StringComparer.Ordinal)
                 .ToList();
             for (var i = 0; i < ordered.Count; i++)
                 _overloadNames[ordered[i]] = i == 0 ? baseName : $"{baseName}_{i + 1}";
@@ -252,12 +257,14 @@ internal sealed partial class Translate
     {
         var definition = method.OriginalDefinition;
         var baseName = Naming.ToSnake(Naming.UnqualifiedMemberName(definition.Name));
-        var overloads = definition.ContainingType.GetMembers(definition.Name)
+        var overloads = definition.ContainingType.GetMembers()
             .OfType<IMethodSymbol>()
-            .Where(candidate => candidate.MethodKind == MethodKind.Ordinary)
+            .Where(candidate => candidate.MethodKind == MethodKind.Ordinary
+                && Naming.ToSnake(Naming.UnqualifiedMemberName(candidate.Name)) == baseName)
             .OrderBy(candidate => candidate.Parameters.Length)
             .ThenBy(candidate => string.Join(",", candidate.Parameters.Select(
                 parameter => parameter.Type.ToDisplayString())), StringComparer.Ordinal)
+            .ThenBy(candidate => candidate.Name, StringComparer.Ordinal)
             .ToList();
         if (overloads.Count <= 1) return baseName;
         var index = overloads.FindIndex(candidate => SymbolEqualityComparer.Default.Equals(
@@ -293,9 +300,15 @@ internal sealed partial class Translate
         // the declared `ToJson<T>` in `GetMembers`, so a direct match would miss and drop the overload
         // suffix (binding every overload to the base name -> arity errors at cross-file call sites).
         var def = ms.OriginalDefinition;
-        var sameName = def.ContainingType.GetMembers(def.Name)
+        var baseName = Naming.ToSnake(def.Name);
+        var sameName = def.ContainingType.GetMembers()
             .OfType<IMethodSymbol>()
-            .Where(m => m.MethodKind == MethodKind.Ordinary)
+            .Where(m => m.MethodKind == MethodKind.Ordinary
+                && Naming.ToSnake(m.Name) == baseName)
+            .OrderBy(m => m.Parameters.Length)
+            .ThenBy(m => string.Join(",", m.Parameters.Select(
+                parameter => parameter.Type.ToDisplayString())), StringComparer.Ordinal)
+            .ThenBy(m => m.Name, StringComparer.Ordinal)
             .ToList();
         var suffix = string.Empty;
         if (sameName.Count > 1)
@@ -312,7 +325,7 @@ internal sealed partial class Translate
             return s.StartsWith("r#", StringComparison.Ordinal) ? s[2..] : s;
         }
 
-        return $"{Bare(Naming.ToSnake(ms.ContainingType.Name))}_{Bare(Naming.ToSnake(ms.Name))}{suffix}";
+        return $"{Bare(Naming.ToSnake(ms.ContainingType.Name))}_{Bare(baseName)}{suffix}";
     }
 
     /// <summary>
@@ -373,7 +386,7 @@ internal sealed partial class Translate
             // function that USES the class type param must carry it (`fn visit<T>(..)`).
             var staticClassParams = TypeParamNames(cls.TypeParameterList);
             var staticConstraints = ExtractConstraints(cls.ConstraintClauses);
-            foreach (var sm in cls.Members.OfType<MethodDeclarationSyntax>())
+            foreach (var sm in cls.Members.OfType<MethodDeclarationSyntax>().Where(m => !IsTestMethod(m)))
                 module.Functions.Add(LowerMethod(sm, staticClassParams, staticConstraints));
 
             // A static class's computed properties are free functions too. They used to be skipped
@@ -409,6 +422,7 @@ internal sealed partial class Translate
             var savedModel = _model;
             _model = baseModel;
             AssignOverloadNames(flattenBase);
+            AssignFieldNames(flattenBase, st);
             LowerInstanceFields(flattenBase, st, fieldInits, module);
             LowerPropertyMembers(flattenBase, st, fieldInits, module);
             if (!cls.Members.OfType<ConstructorDeclarationSyntax>().Any())
@@ -421,6 +435,7 @@ internal sealed partial class Translate
             _model = savedModel;
         }
 
+        AssignFieldNames(cls, st);
         LowerInstanceFields(cls, st, fieldInits, module);
 
         // A class deriving from an abstract-class-as-trait carries the base's readonly fields (a Rust
@@ -519,10 +534,10 @@ internal sealed partial class Translate
             var savedModel2 = _model;
             _model = baseModel;
             var baseConstraints = MergeConstraints(constraints, ExtractConstraints(flattenBase.ConstraintClauses));
-            foreach (var bm in flattenBase.Members.OfType<MethodDeclarationSyntax>())
+            foreach (var bm in flattenBase.Members.OfType<MethodDeclarationSyntax>().Where(m => !IsTestMethod(m)))
             {
                 if (bm.Modifiers.Any(SyntaxKind.AbstractKeyword)
-                    || cls.Members.OfType<MethodDeclarationSyntax>()
+                    || cls.Members.OfType<MethodDeclarationSyntax>().Where(m => !IsTestMethod(m))
                         .Any(dm => dm.Identifier.Text == bm.Identifier.Text
                                    && dm.ParameterList.Parameters.Count == bm.ParameterList.Parameters.Count))
                     continue;
@@ -536,7 +551,7 @@ internal sealed partial class Translate
             _model = savedModel2;
         }
 
-        foreach (var m in cls.Members.OfType<MethodDeclarationSyntax>())
+        foreach (var m in cls.Members.OfType<MethodDeclarationSyntax>().Where(x => !IsTestMethod(x)))
         {
             _pendingHoisted.Clear();
             st.Methods.Add(LowerMethod(m, movableParams, constraints));
@@ -551,6 +566,52 @@ internal sealed partial class Translate
         AddInterfaceImpls(st);
         AddAbstractBaseImpl(st, cls);
         module.Structs.Add(st);
+    }
+
+    private void AssignFieldNames(TypeDeclarationSyntax declaration, IrStruct structure)
+    {
+        var used = structure.Fields.Select(field => field.Name)
+            .ToHashSet(StringComparer.Ordinal);
+        foreach (var member in declaration.Members)
+        {
+            var symbols = member switch
+            {
+                FieldDeclarationSyntax field =>
+                    field.Declaration.Variables
+                        .Select(variable => _model.GetDeclaredSymbol(variable) as ISymbol)
+                        .Where(symbol => symbol is not null)
+                        .Select(symbol => symbol!),
+                PropertyDeclarationSyntax property when IsAutoProperty(property) =>
+                    _model.GetDeclaredSymbol(property) is { } symbol
+                        ? new[] { symbol }
+                        : Array.Empty<ISymbol>(),
+                _ => Array.Empty<ISymbol>()
+            };
+
+            foreach (var symbol in symbols)
+            {
+                var key = symbol.OriginalDefinition;
+                if (_fieldNames.ContainsKey(key)) continue;
+
+                var baseName = Naming.ToSnake(symbol.Name);
+                var name = baseName;
+                var suffix = 2;
+                while (!used.Add(name))
+                    name = $"{baseName}_{suffix++}";
+                if (name != baseName)
+                    Notes.Add(
+                        $"field name collision: `{symbol.Name}` is emitted as `{name}`");
+                _fieldNames[key] = name;
+            }
+        }
+    }
+
+    private string FieldRustName(ISymbol? symbol, string fallback)
+    {
+        return symbol is not null
+               && _fieldNames.TryGetValue(symbol.OriginalDefinition, out var mapped)
+            ? mapped
+            : fallback;
     }
 
     // Instance/const/static field loop, extracted so inheritance flattening can run it for a base
@@ -592,16 +653,25 @@ internal sealed partial class Translate
                     continue;
                 }
 
-                var fsnake = Naming.ToSnake(v.Identifier.Text);
+                var fsnake = FieldRustName(
+                    _model.GetDeclaredSymbol(v), Naming.ToSnake(v.Identifier.Text));
                 if (v.Initializer is { } finit) fieldInits[fsnake] = finit.Value;
 
                 // A nullable-oblivious reference field assigned `null` is modeled `Option<T>`.
                 if (frt is not OptionType && IsNullableModeledMember(_model.GetDeclaredSymbol(v)))
                     frt = new OptionType(frt);
 
-                st.Fields.Add(new IrField(fsnake, frt));
+                AddStructField(st, fsnake, frt);
             }
         }
+    }
+
+    private static void AddStructField(IrStruct structure, string name, RustType type)
+    {
+        if (structure.Fields.Any(field => field.Name == name))
+            throw new InvalidOperationException(
+                $"Rust field name collision in '{structure.Name}': '{name}'");
+        structure.Fields.Add(new IrField(name, type));
     }
 
     /// <summary>
@@ -696,13 +766,14 @@ internal sealed partial class Translate
                     continue;
                 }
 
-                if (prop.Initializer is { } pinit) fieldInits[snake] = pinit.Value;
+                var fieldName = FieldRustName(psym, snake);
+                if (prop.Initializer is { } pinit) fieldInits[fieldName] = pinit.Value;
 
                 // A nullable-oblivious auto-property assigned `null` is modeled `Option<T>` (see fields).
                 if (pt is not OptionType && IsNullableModeledMember(psym))
                     pt = new OptionType(pt);
 
-                st.Fields.Add(new IrField(snake, pt));
+                AddStructField(st, fieldName, pt);
             }
             else if (prop.AccessorList is { } accessors)
             {
@@ -854,7 +925,7 @@ internal sealed partial class Translate
         if (st.Symbol?.BaseType is not INamedTypeSymbol baseSym || !IsTraitAbstractBase(baseSym)) return;
 
         var implMethods = new List<IrInterfaceMethod>();
-        foreach (var m in cls.Members.OfType<MethodDeclarationSyntax>())
+        foreach (var m in cls.Members.OfType<MethodDeclarationSyntax>().Where(x => !IsTestMethod(x)))
         {
             if (!m.Modifiers.Any(SyntaxKind.OverrideKeyword)) continue;
 
@@ -1045,7 +1116,7 @@ internal sealed partial class Translate
         _currentOwnerName = null;
         AssignOverloadNames(iface);
         var methods = new List<IrTraitMethod>();
-        foreach (var m in iface.Members.OfType<MethodDeclarationSyntax>())
+        foreach (var m in iface.Members.OfType<MethodDeclarationSyntax>().Where(x => !IsTestMethod(x)))
         {
             var sym = _model.GetDeclaredSymbol(m);
             var ps = m.ParameterList.Parameters
@@ -1115,7 +1186,7 @@ internal sealed partial class Translate
             methods.Add(new IrTraitMethod(Naming.WithPrefix("__", fname), new List<IrParam>(), LowerType(f.Type), SelfKind.Ref));
         }
 
-        foreach (var m in cls.Members.OfType<MethodDeclarationSyntax>())
+        foreach (var m in cls.Members.OfType<MethodDeclarationSyntax>().Where(x => !IsTestMethod(x)))
         {
             var msym = _model.GetDeclaredSymbol(m);
             var name = MethodName(msym, Naming.ToSnake(m.Identifier.Text));

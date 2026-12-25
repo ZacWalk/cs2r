@@ -202,10 +202,7 @@ internal sealed partial class Translate
                     cb = new MethodCallExpr(cb, "to_lowercase", Array.Empty<IrExpr>(), null) { Type = new StringType() };
                 }
 
-                var caStr = new MethodCallExpr(ca, "as_str", Array.Empty<IrExpr>(), null) { Type = new StringType() };
-                var cbStr = new MethodCallExpr(cb, "as_str", Array.Empty<IrExpr>(), null) { Type = new StringType() };
-                var cmp = new MethodCallExpr(caStr, "cmp", new List<IrExpr> { cbStr }, null);
-                result = new CastExpr(cmp, PrimType.I32) { Type = PrimType.I32 };
+                result = new IntrinsicExpr("string_compare_utf16", [ca, cb]) { Type = PrimType.I32 };
                 return true;
             }
             default:
@@ -642,6 +639,8 @@ internal sealed partial class Translate
                 SpecialType.System_String or SpecialType.System_Int32 or SpecialType.System_Boolean)
             {
                 var value = LowerExpr(inv.ArgumentList.Arguments[0].Expression);
+                if (parameter.Type.SpecialType == SpecialType.System_Boolean)
+                    value = new IntrinsicExpr("bool_string", [value]) { Type = new StringType() };
                 return new CallExpr("println!", [new LiteralExpr("\"{}\""), value]) { Type = t };
             }
             return UnmappedStaticCall("Console", "WriteLine", t);
@@ -847,17 +846,25 @@ internal sealed partial class Translate
                 ContainingType.SpecialType: SpecialType.System_String,
                 Parameters: { Length: 2 } splitParams
             }
-            && splitParams[0].Type is IArrayTypeSymbol { ElementType.SpecialType: SpecialType.System_String })
+            && splitParams[0].Type is IArrayTypeSymbol { ElementType.SpecialType: SpecialType.System_String }
+            && splitParams[1].Type.Name == "StringSplitOptions")
         {
             var text = LowerExpr(split.Expression);
             var separators = LowerExpr(inv.ArgumentList.Arguments[0].Expression);
             separators = new MethodCallExpr(separators, "clone", Array.Empty<IrExpr>(), null)
                 { Type = separators.Type };
-            var removeEmpty = inv.ArgumentList.Arguments[1].Expression.ToString()
-                .Contains("RemoveEmptyEntries", StringComparison.Ordinal);
+            var option = _model.GetConstantValue(inv.ArgumentList.Arguments[1].Expression);
+            if (!option.HasValue || option.Value is null)
+                return TodoGap("Split with non-constant options", inv, t);
+
+            var optionBits = System.Convert.ToInt64(option.Value);
+            if ((optionBits & 2) != 0)
+                return TodoGap("Split with TrimEntries", inv, t);
+
+            var removeEmpty = (optionBits & 1) != 0;
             return new CallExpr("split_strings", new List<IrExpr>
             {
-                text,
+                new UnaryExpr("&", text) { Type = text.Type },
                 separators,
                 new LiteralExpr(removeEmpty ? "true" : "false") { Type = PrimType.Bool }
             }) { Type = t };
@@ -1172,6 +1179,14 @@ internal sealed partial class Translate
         {
             var arg = LowerExpr(inv.ArgumentList.Arguments[0].Expression);
             var m = convertAccess.Name.Identifier.Text;
+            if (m == "ToString"
+                && _model.GetTypeInfo(inv.ArgumentList.Arguments[0].Expression).Type?.SpecialType
+                    is SpecialType.System_Single or SpecialType.System_Double)
+                return TodoGap("default floating ToString", inv, new StringType());
+            if (m == "ToString"
+                && _model.GetTypeInfo(inv.ArgumentList.Arguments[0].Expression).Type?.SpecialType
+                    == SpecialType.System_Boolean)
+                return new IntrinsicExpr("bool_string", [arg]) { Type = new StringType() };
             if (m == "ToString")
                 return new MethodCallExpr(arg, "to_string", Array.Empty<IrExpr>(), null) { Type = new StringType() };
 
@@ -1185,9 +1200,18 @@ internal sealed partial class Translate
                 "ToUInt32" => "u32",
                 "ToInt64" => "i64",
                 "ToUInt64" => "u64",
-                "ToSingle" or "ToDouble" => "f64",
+                "ToSingle" => "f32",
+                "ToDouble" => "f64",
                 _ => null
             };
+            if (prim is not null && m is not ("ToSingle" or "ToDouble")
+                && (_model.GetTypeInfo(inv.ArgumentList.Arguments[0].Expression).Type?.SpecialType
+                    is SpecialType.System_Double or SpecialType.System_Single))
+            {
+                var rounded = new IntrinsicExpr("round_ties_even", [arg]) { Type = PrimType.F64 };
+                return new CastExpr(rounded, new PrimType(prim)) { Type = t };
+            }
+
             if (prim is not null) return new CastExpr(arg, new PrimType(prim)) { Type = t };
         }
 
@@ -1266,6 +1290,17 @@ internal sealed partial class Translate
             && inv.ArgumentList.Arguments.Count == 1
             && _model.GetSymbolInfo(inv).Symbol is IMethodSymbol)
         {
+            var compareReceiverType = _model.GetTypeInfo(cmpAccess.Expression).Type?.SpecialType;
+            if (compareReceiverType == SpecialType.System_String)
+                return TodoGap("string.CompareTo uses the current culture", inv, PrimType.I32);
+
+            if (compareReceiverType is SpecialType.System_Double or SpecialType.System_Single)
+            {
+                return new IntrinsicExpr("float_compare",
+                    [LowerExpr(cmpAccess.Expression), LowerExpr(inv.ArgumentList.Arguments[0].Expression)])
+                    { Type = PrimType.I32 };
+            }
+
             var cmpRecv = UnwrapIfOption(LowerExpr(cmpAccess.Expression));
             var cmpOther = LowerExpr(inv.ArgumentList.Arguments[0].Expression);
             var cmp = new MethodCallExpr(cmpRecv, "cmp", new List<IrExpr> { new UnaryExpr("&", cmpOther) }, null)
@@ -1283,10 +1318,11 @@ internal sealed partial class Translate
             }
             && inv.ArgumentList.Arguments.Count == 2)
         {
-            var start = LowerExpr(inv.ArgumentList.Arguments[0].Expression);
-            var count = LowerExpr(inv.ArgumentList.Arguments[1].Expression);
-            var end = new BinaryExpr("+", start, count) { Type = new PrimType("i32") };
-            return new RangeExpr(start, end) { Type = t };
+            return new IntrinsicExpr(
+                "enumerable_range",
+                [LowerExpr(inv.ArgumentList.Arguments[0].Expression),
+                 LowerExpr(inv.ArgumentList.Arguments[1].Expression)])
+                { Type = t };
         }
 
         // `Enumerable.Repeat(value, count)` -> `vec![value; count as usize]`. The result is an
@@ -1419,6 +1455,18 @@ internal sealed partial class Translate
                 return PreludeShimTypes.Contains(extType)
                     ? new CallExpr($"{extType}::{Naming.ToSnake(ma.Name.Identifier.Text)}", args) { Type = t }
                     : UnmappedStaticCall(extType, ma.Name.Identifier.Text, t);
+
+            if (sym is { Name: "ToString", Parameters.Length: 0 }
+                && _model.GetTypeInfo(ma.Expression).Type?.SpecialType
+                    is SpecialType.System_Single or SpecialType.System_Double)
+                return TodoGap("default floating ToString", inv, new StringType());
+
+            if (sym is
+                {
+                    Name: "ToString", Parameters.Length: 0,
+                    ContainingType.SpecialType: SpecialType.System_Boolean
+                })
+                return new IntrinsicExpr("bool_string", [LowerExpr(ma.Expression)]) { Type = new StringType() };
 
             var recv = UnwrapIfOption(LowerExpr(ma.Expression));
             // `IComparer<T>.Compare` takes `&T` in Rust; borrow the args so comparing two elements that

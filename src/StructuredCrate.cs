@@ -118,8 +118,6 @@ internal static class StructuredCrate
         IReadOnlyList<string>? preludeEnums = null)
     {
         var src = Path.Combine(crateDir, "src");
-        if (Directory.Exists(src)) Directory.Delete(src, true);
-
         Directory.CreateDirectory(src);
 
         // dirRel ("" == crate root) -> (childModuleName -> isCfgTestLeaf)

@@ -40,10 +40,10 @@ internal static class OwnershipSolver
                 // A type mutated through `&mut self` anywhere is mutable when shared.
                 if (st.Methods.Any(fn => fn.Self == SelfKind.RefMut)) mutated.Add(st.Name);
 
-                foreach (var fn in st.Methods) CollectFacts(fn.Body, shared, mutated);
+                foreach (var fn in st.Methods) CollectFacts(fn.Body, fn.Params, shared, mutated);
             }
 
-            foreach (var fn in m.Functions) CollectFacts(fn.Body, shared, mutated);
+            foreach (var fn in m.Functions) CollectFacts(fn.Body, fn.Params, shared, mutated);
         }
 
         // Inline-embedding graph: owner -> types of its NamedType fields. `Vec`/collection
@@ -174,8 +174,15 @@ internal static class OwnershipSolver
 
     // ---- Fact collection --------------------------------------------------
 
-    private static void CollectFacts(IReadOnlyList<IrStmt> body, HashSet<string> shared, HashSet<string> mutated)
+    private static void CollectFacts(
+        IReadOnlyList<IrStmt> body,
+        IReadOnlyList<IrParam> parameters,
+        HashSet<string> shared,
+        HashSet<string> mutated)
     {
+        foreach (var parameter in parameters)
+            RecordType(parameter.Name, parameter.Type);
+
         // storeCounts: how many times a given binding is stored into an owner slot
         // within this body. ≥2 distinct stores of the same binding ⇒ aliasing.
         var storeCounts = new Dictionary<string, int>();
@@ -204,6 +211,10 @@ internal static class OwnershipSolver
                 if (a.Target is FieldAccess fa)
                 {
                     MarkMutated(fa.Receiver, mutated);
+                    RecordStore(a.Value, storeCounts);
+                }
+                else if (a.Target is IndexAccess)
+                {
                     RecordStore(a.Value, storeCounts);
                 }
 
@@ -238,6 +249,13 @@ internal static class OwnershipSolver
             case ForEachStmt fe:
                 WalkExpr(fe.Iter, storeCounts, mutated);
                 foreach (var b in fe.Body) WalkStmt(b, storeCounts, mutated);
+                break;
+
+            case MatchStmt ms:
+                WalkExpr(ms.Scrutinee, storeCounts, mutated);
+                foreach (var arm in ms.Arms)
+                    foreach (var statement in arm.Body)
+                        WalkStmt(statement, storeCounts, mutated);
                 break;
 
             case BlockStmt blk:
@@ -306,6 +324,27 @@ internal static class OwnershipSolver
             case ArrayRepeatExpr ar:
                 WalkExpr(ar.Value, storeCounts, mutated);
                 WalkExpr(ar.Count, storeCounts, mutated);
+                break;
+
+            case BlockExpr be:
+                foreach (var statement in be.Stmts)
+                    WalkStmt(statement, storeCounts, mutated);
+                WalkExpr(be.Result, storeCounts, mutated);
+                break;
+
+            case MatchExpr me:
+                WalkExpr(me.Scrutinee, storeCounts, mutated);
+                foreach (var arm in me.Arms)
+                {
+                    if (arm.Guard is not null)
+                        WalkExpr(arm.Guard, storeCounts, mutated);
+                    WalkExpr(arm.Body, storeCounts, mutated);
+                }
+                break;
+
+            case LetExpr le:
+                WalkExpr(le.Init, storeCounts, mutated);
+                WalkExpr(le.Body, storeCounts, mutated);
                 break;
 
             case UnaryExpr { Op: "++" or "--" } u when u.Operand is FieldAccess fa:

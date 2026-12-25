@@ -281,6 +281,12 @@ internal sealed class RustCodeGen
                     ScanStmtForMutArgs(b, names);
                 foreach (var b in tc.Finally) ScanStmtForMutArgs(b, names);
                 break;
+            case MatchStmt ms:
+                ScanExprForMutArgs(ms.Scrutinee, names);
+                foreach (var arm in ms.Arms)
+                    foreach (var statement in arm.Body)
+                        ScanStmtForMutArgs(statement, names);
+                break;
             case BlockStmt blk:
                 foreach (var b in blk.Stmts) ScanStmtForMutArgs(b, names);
                 break;
@@ -320,6 +326,11 @@ internal sealed class RustCodeGen
             StructInitExpr si => si.Inits.Select(x => x.Value),
             MethodCallExpr m => new[] { m.Receiver }.Concat(m.Args),
             CallExpr c => (c.Receiver is null ? Enumerable.Empty<IrExpr>() : new[] { c.Receiver }).Concat(c.Args),
+            MatchExpr me => new[] { me.Scrutinee }.Concat(me.Arms.SelectMany(arm =>
+                arm.Guard is null ? new[] { arm.Body } : new[] { arm.Guard, arm.Body })),
+            LetExpr le => new[] { le.Init, le.Body },
+            SliceRangeExpr sr => new[] { sr.Recv, sr.End },
+            SliceFromToExpr sf => new[] { sf.Recv, sf.Start, sf.End },
             ClosureExpr cl => new[] { cl.Body },
             BlockExpr be => be.Stmts.SelectMany(SubStmtExprs).Append(be.Result),
             _ => Enumerable.Empty<IrExpr>()
@@ -357,6 +368,11 @@ internal sealed class RustCodeGen
                 break;
             case ForEachStmt fe:
                 foreach (var b in fe.Body) MarkLetsMutable(b, names);
+                break;
+            case MatchStmt ms:
+                foreach (var arm in ms.Arms)
+                    foreach (var statement in arm.Body)
+                        MarkLetsMutable(statement, names);
                 break;
             case TryCatchStmt tc:
                 foreach (var b in tc.Try) MarkLetsMutable(b, names);
@@ -750,10 +766,11 @@ internal sealed class RustCodeGen
     private void RenderEnum(IrEnum en)
     {
         // A closed-hierarchy ADT enum carries (boxed) struct payloads: it can't be `Copy` and its
-        // `Eq`/`Default` depend on the payloads, so derive only the always-safe `Debug, Clone`.
+        // `Eq`/`Default` depend on the payloads, and the payload structs are not required to implement
+        // `Debug`, so only `Clone` is always safe.
         if (en.IsAdt)
         {
-            Line("#[derive(Debug, Clone)]");
+            Line("#[derive(Clone)]");
             Line($"pub enum {en.Name} {{");
             _indent++;
             for (var i = 0; i < en.Variants.Count; i++)
@@ -1819,6 +1836,14 @@ internal sealed class RustCodeGen
         _wantOwned = strat is OwnershipStrategy.Move or OwnershipStrategy.Copy;
         switch (want)
         {
+            case not null when strat == OwnershipStrategy.Rc && e is NewExpr or StructInitExpr:
+                return $"Rc::new({RenderExpr(e)})";
+            case not null when strat == OwnershipStrategy.RcRefCell && e is NewExpr or StructInitExpr:
+                return $"Rc::new(RefCell::new({RenderExpr(e)}))";
+            case not null when strat == OwnershipStrategy.Arc && e is NewExpr or StructInitExpr:
+                return $"Arc::new({RenderExpr(e)})";
+            case not null when strat == OwnershipStrategy.ArcMutex && e is NewExpr or StructInitExpr:
+                return $"Arc::new(Mutex::new({RenderExpr(e)}))";
             // A callable slot is `Box<dyn Fn..>`: a closure literal or a bare function path does not
             // coerce to it on its own, it has to be boxed here.
             case DynFnType when e is ClosureExpr or RawExpr:
@@ -1937,6 +1962,20 @@ internal sealed class RustCodeGen
             "max" or "min" => $"({A(0)}).{ic.Name}({A(1)})",
             "powf" or "log" or "atan2" => $"({A(0)} as f64).{ic.Name}({A(1)} as f64)",
             "hash_code" => $"stable_hash_code(&{A(0)})",
+            "round_ties_even" => $"({A(0)} as f64).round_ties_even()",
+            "float_sign" => $"{{ let __s = ({A(0)}) as f64; if __s.is_nan() {{ panic!(\"ArithmeticException: Sign of NaN\") }} else if __s > 0.0 {{ 1i32 }} else if __s < 0.0 {{ -1i32 }} else {{ 0i32 }} }}",
+            "float_compare" => $"{{ let __a = ({A(0)}) as f64; let __b = ({A(1)}) as f64; if __a < __b {{ -1i32 }} else if __a > __b {{ 1i32 }} else if __a == __b {{ 0i32 }} else if __a.is_nan() && __b.is_nan() {{ 0i32 }} else if __a.is_nan() {{ -1i32 }} else {{ 1i32 }} }}",
+            "nullable_bool_string" => $"{{ let __value = &({A(0)}); __value.as_ref().map(|__item| if *__item {{ \"True\".to_string() }} else {{ \"False\".to_string() }}).unwrap_or_default() }}",
+            "nullable_to_string" => $"{{ let __value = &({A(0)}); __value.as_ref().map(|__item| __item.to_string()).unwrap_or_default() }}",
+            "string_length_utf16" => $"{{ let __text = &({A(0)}); if __text.is_ascii() {{ __text.len() as i32 }} else {{ __text.encode_utf16().count() as i32 }} }}",
+            "enumerable_range" => $"{{ let __start = ({A(0)}) as i64; let __count = ({A(1)}) as i64; if __count < 0 || (__count > 0 && __start + __count - 1 > i32::MAX as i64) {{ panic!(\"ArgumentOutOfRangeException: Enumerable.Range\") }} (__start..__start + __count).map(|__value| __value as i32) }}",
+            "nonnegative_usize" => $"std::cmp::max(({A(0)}), 0) as usize",
+            "string_compare_utf16" => $"{{ let __a = &({A(0)}); let __b = &({A(1)}); let mut __ai = __a.encode_utf16(); let mut __bi = __b.encode_utf16(); loop {{ match (__ai.next(), __bi.next()) {{ (Some(__x), Some(__y)) if __x != __y => break __x as i32 - __y as i32, (Some(_), None) => break 1, (None, Some(_)) => break -1, (None, None) => break 0, _ => {{}} }} }} }}",
+            "bool_string" => $"if {A(0)} {{ \"True\".to_string() }} else {{ \"False\".to_string() }}",
+            "substring_utf16" => $"{{ let __text = &({A(0)}); let __start_i = {A(1)}; if __start_i < 0 {{ panic!(\"ArgumentOutOfRangeException: start\") }} let __start = __start_i as usize; if __text.is_ascii() {{ if __start > __text.len() {{ panic!(\"ArgumentOutOfRangeException: start\") }} __text[__start..].to_string() }} else {{ let __units: Vec<u16> = __text.encode_utf16().collect(); if __start > __units.len() {{ panic!(\"ArgumentOutOfRangeException: start\") }} String::from_utf16(&__units[__start..]).unwrap() }} }}",
+            "substring_utf16_len" => $"{{ let __text = &({A(0)}); let __start_i = {A(1)}; let __len_i = {A(2)}; if __start_i < 0 || __len_i < 0 {{ panic!(\"ArgumentOutOfRangeException: start or length\") }} let __start = __start_i as usize; let __len = __len_i as usize; if __text.is_ascii() {{ if __start > __text.len() || __len > __text.len() - __start {{ panic!(\"ArgumentOutOfRangeException: length\") }} __text[__start..__start + __len].to_string() }} else {{ let __units: Vec<u16> = __text.encode_utf16().collect(); if __start > __units.len() || __len > __units.len() - __start {{ panic!(\"ArgumentOutOfRangeException: length\") }} String::from_utf16(&__units[__start..__start + __len]).unwrap() }} }}",
+            "index_of_utf16" => $"{{ let __text = &({A(0)}); __text.find(std::borrow::Borrow::<str>::borrow(&({A(1)}))).map(|__byte| if __text.is_ascii() {{ __byte as i32 }} else {{ __text[..__byte].encode_utf16().count() as i32 }}).unwrap_or(-1) }}",
+            "string_index_utf16" => $"{{ let __text = &({A(0)}); let __index = {A(1)}; if __index < 0 {{ panic!(\"IndexOutOfRangeException\") }} let __index = __index as usize; if __text.is_ascii() {{ if __index >= __text.len() {{ panic!(\"IndexOutOfRangeException\") }} __text.as_bytes()[__index] as char }} else {{ let __unit = __text.encode_utf16().nth(__index).unwrap_or_else(|| panic!(\"IndexOutOfRangeException\")); if (0xD800..=0xDFFF).contains(&__unit) {{ panic!(\"UTF-16 surrogate cannot be represented as Rust char\") }} char::from_u32(__unit as u32).unwrap() }} }}",
             "clone_deref" => $"(*{A(0)}).clone()",
             _ => $"({A(0)} as f64).{ic.Name}()" // sqrt, exp, ln, sin, cos, ...
         };

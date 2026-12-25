@@ -17,7 +17,29 @@ namespace cs2r.Pipeline;
 internal static class Converter
 {
     public static int Run(CSharpCompilation compilation, IReadOnlyList<SyntaxTree> trees, string outputDir,
-        bool singleFile)
+        bool singleFile, int compileErrors = 0)
+    {
+        var stagingDir = OutputManifest.BeginRun(outputDir);
+        try
+        {
+            var result = RunCore(
+                compilation, trees, stagingDir, outputDir, singleFile, compileErrors);
+            OutputManifest.Commit(stagingDir, outputDir);
+            return result;
+        }
+        finally
+        {
+            OutputManifest.Discard(stagingDir);
+        }
+    }
+
+    private static int RunCore(
+        CSharpCompilation compilation,
+        IReadOnlyList<SyntaxTree> trees,
+        string outputDir,
+        string displayedOutputDir,
+        bool singleFile,
+        int compileErrors)
     {
         Directory.CreateDirectory(outputDir);
 
@@ -57,7 +79,7 @@ internal static class Converter
 
         foreach (var tree in trees)
         {
-            if (tree.FilePath == "_GlobalUsings.cs" || IsTestFile(tree.FilePath)) continue;
+            if (tree.FilePath == "_GlobalUsings.cs" || (!singleFile && IsPureTestFile(tree))) continue;
 
             var root = (CompilationUnitSyntax)tree.GetRoot();
             if (!root.DescendantNodes().Any(n => n is BaseTypeDeclarationSyntax or DelegateDeclarationSyntax))
@@ -102,7 +124,7 @@ internal static class Converter
         var skippedTests = 0;
         foreach (var tree in trees)
         {
-            if (tree.FilePath == "_GlobalUsings.cs" || !IsTestFile(tree.FilePath)) continue;
+            if (tree.FilePath == "_GlobalUsings.cs") continue;
 
             var root = (CompilationUnitSyntax)tree.GetRoot();
             var methods = root.DescendantNodes().OfType<MethodDeclarationSyntax>().Where(Translate.IsTestMethod)
@@ -114,8 +136,32 @@ internal static class Converter
             var module = new IrModule(new List<string> { modName });
             var notes = new List<string>();
 
+            if (singleFile)
+            {
+                skippedTests += methods.Count;
+                notes.Add("test: single-file output does not emit Rust #[test] functions; use project input");
+                tests.Add(new ConvUnit(
+                    tree, modName, module, notes, new List<string>(), new List<string>(), true, false, 0));
+                continue;
+            }
+
             foreach (var tm in methods)
             {
+                if (Translate.IsIgnoredTest(tm))
+                {
+                    notes.Add($"test: ignored `{tm.Identifier.Text}` (NUnit [Ignore]/[Explicit])");
+                    skippedTests++;
+                    continue;
+                }
+
+                if (tm.Ancestors().OfType<TypeDeclarationSyntax>().FirstOrDefault() is { } owner
+                    && UsesUnsupportedFixtureMethod(tm, owner, model))
+                {
+                    notes.Add($"test: skipped `{tm.Identifier.Text}` (fixture helper method is not a fixture prelude)");
+                    skippedTests++;
+                    continue;
+                }
+
                 var lowerer = new Translate(model, compilation);
                 if (tm.Ancestors().OfType<TypeDeclarationSyntax>().FirstOrDefault() is { } fixtureClass)
                     lowerer.SetTestFixture(fixtureClass);
@@ -139,6 +185,8 @@ internal static class Converter
                 if (lowerer.Notes.Count != 0 || fns.Any(f => f.Body.Count == 0))
                 {
                     notes.Add($"test: skipped `{tm.Identifier.Text}` (unmapped construct)");
+                    notes.AddRange(lowerer.Notes.Select(note =>
+                        $"test: `{tm.Identifier.Text}`: {note}"));
                     skippedTests++;
                     continue;
                 }
@@ -221,6 +269,13 @@ internal static class Converter
             var fallibleSyms = FallibilityAnalysis.Run(modules);
             errorVariants = ResultLowering.Run(modules, fallibleSyms);
             PropagateFallibilityToInterfaces(modules);
+            foreach (var unit in live)
+            foreach (var gap in unit.Module.Structs.SelectMany(structure => structure.Methods)
+                         .Concat(unit.Module.Functions)
+                         .SelectMany(function => function.Gaps)
+                         .Distinct(StringComparer.Ordinal))
+                if (!unit.Notes.Contains(gap, StringComparer.Ordinal))
+                    unit.Notes.Add(gap);
             Phase("result-lowering");
         }
         catch (Exception ex)
@@ -283,6 +338,25 @@ internal static class Converter
             u.Exports.AddRange(exports.Order(StringComparer.Ordinal));
         }
 
+        foreach (var collision in sources
+                     .Where(source => !source.Threw)
+                     .SelectMany(source => source.Module.Structs.Select(structure => (source, Name: structure.Name))
+                         .Concat(source.Module.Enums.Select(enumType => (source, Name: enumType.Name)))
+                         .Concat(source.Module.Traits.Select(trait => (source, Name: trait.Name)))
+                         .Concat(source.Module.Functions.Select(function => (source, Name: function.Name)))
+                         .Concat(source.Module.Statics.Select(field => (source, Name: field.Name))))
+                     .GroupBy(item => item.Name, StringComparer.Ordinal)
+                     .Where(group => group.Select(item => item.source).Distinct().Count() > 1))
+        {
+            var locations = collision.Select(item =>
+                    $"{Path.GetFileName(item.source.Tree.FilePath)}:{string.Join(".", item.source.Namespace)}")
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+            foreach (var unit in collision.Select(item => item.source).Distinct())
+                unit.Notes.Add(
+                    $"crate: generated name collision `{collision.Key}` across {string.Join(", ", locations)}");
+        }
+
         // ---- Emit. ----
         // Synthesized BCL enums (referenced but source-less, e.g. JsonValueKind) go once into the
         // prelude, unless a converted user type already owns that name (avoids a prelude collision).
@@ -301,21 +375,25 @@ internal static class Converter
         else
             EmitCrate(outputDir, sources, tests, preludeItems);
 
-        var report = ReportWriter.Build(sources, tests, portedTests, skippedTests, singleFile, outputDir);
+        var report = ReportWriter.Build(
+            sources, tests, portedTests, skippedTests, singleFile, outputDir, compileErrors);
         File.WriteAllText(Path.Combine(outputDir, "report.md"), report);
-        var jsonReport = ReportWriter.BuildJson(sources, tests, portedTests, skippedTests, singleFile, analysisFailed);
+        var jsonReport = ReportWriter.BuildJson(
+            sources, tests, portedTests, skippedTests, singleFile, analysisFailed, compileErrors);
         File.WriteAllText(Path.Combine(outputDir, "report.json"), jsonReport);
 
         Console.WriteLine($"  source files    : {sources.Count}");
         Console.WriteLine($"  tests converted : {portedTests}"
                           + (skippedTests > 0 ? $" ({skippedTests} skipped)" : string.Empty));
         Console.WriteLine($"  gaps            : {sources.Sum(s => s.Notes.Count)} construct(s) unmapped");
-        Console.WriteLine($"  output          : {outputDir}");
-        Console.WriteLine($"  report          : {Path.Combine(outputDir, "report.md")}");
+        Console.WriteLine($"  output          : {displayedOutputDir}");
+        Console.WriteLine($"  report          : {Path.Combine(displayedOutputDir, "report.md")}");
         if (!singleFile)
         {
             Console.WriteLine();
-            Console.WriteLine($"Next: cd {outputDir} && cargo build" + (portedTests > 0 ? "   (or: cargo test)" : ""));
+            Console.WriteLine(
+                $"Next: cd {displayedOutputDir} && cargo build"
+                + (portedTests > 0 ? "   (or: cargo test)" : string.Empty));
         }
 
         return analysisFailed ? 2 : 0;
@@ -441,12 +519,29 @@ internal static class Converter
         var entries = sources.SelectMany(s => s.Module.Functions).Where(f =>
             !f.IsFallible && f.Symbol is
             {
-                Name: "Main", IsStatic: true, Arity: 0, Parameters.Length: 0, ContainingType.Arity: 0,
+                Name: "Main", IsStatic: true, Arity: 0,
+                Parameters.Length: 0 or 1, ContainingType.Arity: 0,
                 ReturnType.SpecialType: SpecialType.System_Void or SpecialType.System_Int32
-            }).ToList();
+            } main
+            && (main.Parameters.Length == 0
+                || main.Parameters[0].Type is IArrayTypeSymbol
+                {
+                    Rank: 1,
+                    ElementType.SpecialType: SpecialType.System_String
+                })).ToList();
         if (entries is [var entry])
         {
-            var call = $"{entry.Name}()";
+            var argument = entry.Params.Count == 0
+                ? string.Empty
+                : "std::env::args().skip(1).collect::<Vec<String>>()";
+            if (entry.Params.Count == 1)
+                argument = entry.Params[0].Strategy switch
+                {
+                    OwnershipStrategy.Ref => $"&({argument})",
+                    OwnershipStrategy.RefMut => $"&mut ({argument})",
+                    _ => argument
+                };
+            var call = $"{entry.Name}({argument})";
             if (entry.ReturnType is PrimType { Name: "i32" }) call = $"std::process::exit({call})";
             body += $"\nfn main() {{ {call}; }}\n";
         }
@@ -528,14 +623,33 @@ internal static class Converter
         return pairs;
     }
 
-    // A file is a test file if its NAME ends in `Test.cs` / `Tests.cs` (the near-universal C# test
-    // naming). Folder is not consulted, so a construct/helper file that supplies types is converted as
-    // ordinary source even when it lives beside tests.
-    internal static bool IsTestFile(string? path)
+    internal static bool IsPureTestFile(SyntaxTree tree)
     {
-        var p = (path ?? string.Empty).Replace('\\', '/');
-        return p.EndsWith("Test.cs", StringComparison.OrdinalIgnoreCase)
-               || p.EndsWith("Tests.cs", StringComparison.OrdinalIgnoreCase);
+        var types = tree.GetRoot().DescendantNodes().OfType<BaseTypeDeclarationSyntax>().ToList();
+        return types.Count > 0
+               && types.All(type => type is TypeDeclarationSyntax declaration
+                   && declaration.Members.OfType<MethodDeclarationSyntax>().Any(Translate.IsTestMethod)
+                   && !declaration.Members.OfType<MethodDeclarationSyntax>().Any(method =>
+                       !Translate.IsTestMethod(method) && !Translate.IsFixtureLifecycleMethod(method))
+                   && !declaration.Members.Any(member => member is PropertyDeclarationSyntax
+                                                              or EventDeclarationSyntax
+                                                              or DelegateDeclarationSyntax
+                                                              or BaseTypeDeclarationSyntax));
+    }
+
+    private static bool UsesUnsupportedFixtureMethod(
+        MethodDeclarationSyntax test,
+        TypeDeclarationSyntax fixture,
+        SemanticModel model)
+    {
+        var fixtureSymbol = model.GetDeclaredSymbol(fixture);
+        if (fixtureSymbol is null) return false;
+
+        return test.DescendantNodes().OfType<InvocationExpressionSyntax>()
+            .Select(invocation => model.GetSymbolInfo(invocation).Symbol as IMethodSymbol)
+            .Any(method => method is not null
+                && SymbolEqualityComparer.Default.Equals(method.ContainingType, fixtureSymbol)
+                && method.DeclaringSyntaxReferences.Length > 0);
     }
 }
 
